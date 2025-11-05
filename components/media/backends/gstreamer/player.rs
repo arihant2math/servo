@@ -122,6 +122,8 @@ impl AsRef<[f32]> for GStreamerAudioChunk {
 enum PlayerSource {
     Seekable(ServoSrc),
     Stream(ServoMediaStreamSrc),
+    #[cfg(feature = "mse")]
+    MediaSource(gstreamer_mse::MseSrc),
 }
 
 impl MallocSizeOf for PlayerSource {
@@ -417,6 +419,25 @@ impl PlayerInner {
         self.player.set_video_track_enabled(enabled);
         Ok(())
     }
+
+    #[cfg(feature = "mse")]
+    fn attach_media_source(
+        &mut self,
+        source: &dyn servo_media_player::mse::MediaSource,
+    ) -> Result<(), PlayerError> {
+        debug_assert!(self.stream_type == StreamType::MediaSource);
+        let Some(PlayerSource::MediaSource(ref src)) = self.source else {
+            return Err(PlayerError::SetStreamFailed);
+        };
+        let Some(source) = source
+            .as_any()
+            .downcast_ref::<crate::mse::GStreamerMediaSource>()
+        else {
+            return Err(PlayerError::SetStreamFailed);
+        };
+        source.attach(src);
+        Ok(())
+    }
 }
 
 macro_rules! notify(
@@ -673,6 +694,14 @@ impl GStreamerPlayer {
                     PlayerError::Backend(format!("servosrc registration error: {error:?}"))
                 })?;
                 "servosrc://".to_value()
+            },
+            #[cfg(feature = "mse")]
+            StreamType::MediaSource => "mse://".to_value(),
+            #[cfg(not(feature = "mse"))]
+            StreamType::MediaSource => {
+                return Err(PlayerError::Backend(
+                    "Media Source Extensions are not supported".to_owned(),
+                ));
             },
         };
         player.set_property("uri", &uri);
@@ -995,6 +1024,19 @@ impl GStreamerPlayer {
                         });
                         PlayerSource::Stream(media_stream_src)
                     },
+                    #[cfg(feature = "mse")]
+                    StreamType::MediaSource => {
+                        let mse_src = source
+                            .dynamic_cast::<gstreamer_mse::MseSrc>()
+                            .expect("Source element is expected to be a MseSrc!");
+                        let sender_clone = sender.clone();
+                        is_ready_clone.call_once(|| {
+                            let _ = notify!(sender_clone, Ok(()));
+                        });
+                        PlayerSource::MediaSource(mse_src)
+                    },
+                    #[cfg(not(feature = "mse"))]
+                    StreamType::MediaSource => unreachable!(),
                 };
 
                 inner.set_src(source);
@@ -1087,6 +1129,12 @@ impl Player for GStreamerPlayer {
     inner_player_proxy!(set_stream, stream, &MediaStreamId, only_stream, bool);
     inner_player_proxy!(set_audio_track, stream_index, i32, enabled, bool);
     inner_player_proxy!(set_video_track, stream_index, i32, enabled, bool);
+    #[cfg(feature = "mse")]
+    inner_player_proxy!(
+        attach_media_source,
+        source,
+        &dyn servo_media_player::mse::MediaSource
+    );
 
     fn set_download_buffering_enabled(&self, enable: bool) -> Result<(), PlayerError> {
         // We can't use the default implementation because we need to set the

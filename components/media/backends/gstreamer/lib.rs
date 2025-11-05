@@ -10,6 +10,8 @@ mod device_monitor;
 pub mod media_capture;
 pub mod media_stream;
 mod media_stream_source;
+#[cfg(feature = "mse")]
+mod mse;
 pub mod player;
 mod registry_scanner;
 mod render;
@@ -325,6 +327,17 @@ impl Backend for GStreamerBackend {
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor> {
         Box::new(GStreamerDeviceMonitor::new())
+    }
+
+    #[cfg(feature = "mse")]
+    fn create_media_source(&self) -> Option<Box<dyn servo_media_player::mse::MediaSource>> {
+        Some(Box::new(mse::GStreamerMediaSource::new()))
+    }
+
+    #[cfg(feature = "mse")]
+    fn is_media_source_type_supported(&self, mime: &str) -> bool {
+        self.can_play_type(mime) != SupportsMediaType::No &&
+            mse::GStreamerMediaSource::is_type_supported(mime)
     }
 }
 

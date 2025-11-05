@@ -89,6 +89,8 @@ js_jit = ["script/js_jit"]
 # The `dep:` prefixes here mean that these do nothing on Android and OHOS, where these
 # dependencies aren't declared.
 media-gstreamer = ["dep:servo-media-gstreamer", "dep:gstreamer"]
+# Media Source Extensions support, which requires GStreamer 1.26.
+media-gstreamer-mse = ["media-gstreamer", "servo-media-gstreamer?/mse"]
 
 # Allows multiprocess and ipc mode. If enabled this still needs the correct preference flags to use multi process mode.
 multiprocess = ["servo-base/multiprocess", "servo-constellation/multiprocess"]

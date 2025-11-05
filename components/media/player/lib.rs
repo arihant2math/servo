@@ -11,6 +11,7 @@ extern crate servo_media_traits;
 pub mod audio;
 pub mod context;
 pub mod metadata;
+pub mod mse;
 pub mod video;
 
 use malloc_size_of::MallocSizeOf;
@@ -96,6 +97,8 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
+    /// The stream is fed by a Media Source Extensions `MediaSource`.
+    MediaSource,
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
@@ -133,4 +136,9 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+    /// Attach a Media Source Extensions source to the player.
+    /// This method requires the player to be constructed with StreamType::MediaSource.
+    fn attach_media_source(&self, _source: &dyn mse::MediaSource) -> Result<(), PlayerError> {
+        Err(PlayerError::SetStreamFailed)
+    }
 }
