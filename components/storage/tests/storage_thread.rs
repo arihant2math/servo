@@ -12,13 +12,6 @@ use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
 
 fn shutdown_storage_group(threads: &StorageThreads) {
-    let (client_sender, client_receiver) = generic_channel::channel().unwrap();
-    GenericSend::send(threads, ClientStorageThreadMessage::Exit(client_sender))
-        .expect("failed to send client storage exit");
-    client_receiver
-        .recv()
-        .expect("failed to receive client storage exit ack");
-
     let (cache_sender, cache_receiver) = generic_channel::channel().unwrap();
     GenericSend::send(
         threads,
@@ -45,6 +38,13 @@ fn shutdown_storage_group(threads: &StorageThreads) {
     web_storage_receiver
         .recv()
         .expect("failed to receive web storage exit ack");
+
+    let (client_sender, client_receiver) = generic_channel::channel().unwrap();
+    GenericSend::send(threads, ClientStorageThreadMessage::Exit(client_sender))
+        .expect("failed to send client storage exit");
+    client_receiver
+        .recv()
+        .expect("failed to receive client storage exit ack");
 }
 
 #[test]

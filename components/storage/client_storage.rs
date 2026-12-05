@@ -37,6 +37,19 @@ trait RegistryEngine {
         bottle_id: i64,
         name: String,
     ) -> Result<(), ClientStorageError<Self::Error>>;
+    /// Looks up the directory of an existing database, without creating anything.
+    fn get_database(
+        &mut self,
+        bottle_id: i64,
+        name: &str,
+    ) -> Result<Option<PathBuf>, ClientStorageError<Self::Error>>;
+    /// Returns the origins, with their bottle ids, whose bottle for `storage_identifier` in
+    /// a shed of `storage_type` holds at least one database.
+    fn list_origins(
+        &mut self,
+        storage_type: StorageType,
+        storage_identifier: StorageIdentifier,
+    ) -> Result<Vec<(String, i64)>, ClientStorageError<Self::Error>>;
     /// Returns the id of the storage bottle; the caller selects the shed and wraps the
     /// bottle in a storage proxy map.
     fn obtain_a_storage_bottle_map(
@@ -426,7 +439,7 @@ fn directory_size(path: &PathBuf) -> Result<u64, String> {
 impl RegistryEngine for SqliteEngine {
     type Error = rusqlite::Error;
 
-    /// Create a database for the indexedDB endpoint.
+    /// Create a database in the given storage bottle.
     fn create_database(
         &mut self,
         bottle_id: i64,
@@ -486,7 +499,7 @@ impl RegistryEngine for SqliteEngine {
         Ok((path, true))
     }
 
-    /// Delete a database for the indexedDB endpoint.
+    /// Delete a database from the given storage bottle.
     fn delete_database(
         &mut self,
         bottle_id: i64,
@@ -524,6 +537,48 @@ impl RegistryEngine for SqliteEngine {
         std::fs::remove_dir_all(&path).map_err(|_| ClientStorageError::DirectoryDeletionFailed)?;
 
         Ok(())
+    }
+
+    fn get_database(
+        &mut self,
+        bottle_id: i64,
+        name: &str,
+    ) -> Result<Option<PathBuf>, ClientStorageError<Self::Error>> {
+        let path: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT directories.path
+                 FROM directories
+                 JOIN databases ON directories.database_id = databases.id
+                 WHERE databases.bottle_id = ?1 AND databases.name = ?2;",
+                (bottle_id, name),
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(path.map(PathBuf::from))
+    }
+
+    fn list_origins(
+        &mut self,
+        storage_type: StorageType,
+        storage_identifier: StorageIdentifier,
+    ) -> Result<Vec<(String, i64)>, ClientStorageError<Self::Error>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT shelves.origin, bottles.id
+             FROM shelves
+             JOIN sheds ON shelves.shed_id = sheds.id
+             JOIN buckets ON buckets.shelf_id = shelves.id
+             JOIN bottles ON bottles.bucket_id = buckets.id
+             WHERE sheds.storage_type = ?1 AND bottles.identifier = ?2
+             AND EXISTS (SELECT 1 FROM databases WHERE databases.bottle_id = bottles.id);",
+        )?;
+        let origins = stmt
+            .query_map(
+                (storage_type.as_str(), storage_identifier.as_str()),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<Result<_, _>>()?;
+        Ok(origins)
     }
 
     /// <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
@@ -696,11 +751,10 @@ fn storage_shed<E>(
     }
 }
 
-/// The origin used by the registry engine for "obtain a local storage shelf".
+/// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
 ///
-/// Storage is unavailable for opaque origins, see
-/// <https://storage.spec.whatwg.org/#obtain-a-storage-key>.
-fn local_storage_origin(origin: &ImmutableOrigin) -> Result<String, String> {
+/// Storage is unavailable for opaque origins. Returns the origin used by the registry engine.
+fn storage_key(origin: &ImmutableOrigin) -> Result<String, String> {
     if !origin.is_tuple() {
         return Err("Storage is unavailable for opaque origins".to_owned());
     }
@@ -733,13 +787,17 @@ where
                     origin,
                     sender,
                 } => {
-                    let result = storage_shed(storage_type, webview)
-                        .and_then(|shed| {
-                            self.engine.obtain_a_storage_bottle_map(
-                                shed,
-                                storage_identifier,
-                                &origin.ascii_serialization(),
-                            )
+                    let result = storage_key(&origin)
+                        .and_then(|origin| {
+                            storage_shed(storage_type, webview)
+                                .and_then(|shed| {
+                                    self.engine.obtain_a_storage_bottle_map(
+                                        shed,
+                                        storage_identifier,
+                                        &origin,
+                                    )
+                                })
+                                .map_err(|error| format!("{error:?}"))
                         })
                         // <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
                         // Step 8. Let proxyMap be a new storage proxy map whose backing map is
@@ -750,7 +808,7 @@ where
                             bottle_id,
                             handle: ClientStorageThreadHandle::new(self.sender.clone()),
                         });
-                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                    let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::CreateDatabase {
                     bottle_id,
@@ -768,9 +826,25 @@ where
                     let result = self.engine.delete_database(bottle_id, name);
                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
                 },
+                ClientStorageThreadMessage::GetDatabase {
+                    bottle_id,
+                    name,
+                    sender,
+                } => {
+                    let result = self.engine.get_database(bottle_id, &name);
+                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                },
+                ClientStorageThreadMessage::ListOrigins {
+                    storage_type,
+                    storage_identifier,
+                    sender,
+                } => {
+                    let result = self.engine.list_origins(storage_type, storage_identifier);
+                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                },
                 ClientStorageThreadMessage::Persisted { origin, sender } => {
-                    let result = local_storage_origin(&origin)
-                        .and_then(|origin| self.engine.persisted(&origin));
+                    let result =
+                        storage_key(&origin).and_then(|origin| self.engine.persisted(&origin));
                     let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::Persist {
@@ -778,13 +852,13 @@ where
                     permission_granted,
                     sender,
                 } => {
-                    let result = local_storage_origin(&origin)
+                    let result = storage_key(&origin)
                         .and_then(|origin| self.engine.persist(&origin, permission_granted));
                     let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::Estimate { origin, sender } => {
-                    let result = local_storage_origin(&origin)
-                        .and_then(|origin| self.engine.estimate(&origin));
+                    let result =
+                        storage_key(&origin).and_then(|origin| self.engine.estimate(&origin));
                     let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::Exit(sender) => {

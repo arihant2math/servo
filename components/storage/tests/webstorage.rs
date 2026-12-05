@@ -4,7 +4,7 @@
 
 use profile::mem as profile_mem;
 use servo_base::generic_channel as base_channel;
-use servo_base::generic_channel::GenericSend;
+use servo_base::generic_channel::{GenericCallback, GenericSend};
 use servo_base::id::TEST_WEBVIEW_ID;
 use servo_default_resources as _;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -371,15 +371,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
 
     // There should now be no descriptors.
     let descriptors = threads.webstorage_origins(storage_type);
-    match storage_type {
-        WebStorageType::Session => assert_eq!(descriptors.len(), 0),
-        WebStorageType::Local =>
-        // TODO: Fix localStorage to not create origin descriptors for
-        // read only operations (the length check above).
-        {
-            assert_eq!(descriptors.len(), 1)
-        },
-    }
+    assert_eq!(descriptors.len(), 0);
 
     // Restart storage threads.
     let test = test.restart();
@@ -391,15 +383,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
 
     // There should still be no descriptors.
     let descriptors = threads.webstorage_origins(storage_type);
-    match storage_type {
-        WebStorageType::Session => assert_eq!(descriptors.len(), 0),
-        WebStorageType::Local =>
-        // TODO: Fix localStorage to not create origin descriptors for
-        // read only operations (the length check above).
-        {
-            assert_eq!(descriptors.len(), 1)
-        },
-    }
+    assert_eq!(descriptors.len(), 0);
 
     // Set a different value.
     let _ = test.set_item(storage_type, &url.origin(), "foo2", "bar2");
@@ -454,4 +438,44 @@ fn no_storage_type_conflict() {
     // Get session storage item.
     let result = test.get_item(WebStorageType::Session, &url.origin(), "key".into());
     assert_eq!(result, None);
+}
+
+#[test]
+fn read_only_operations_do_not_create_origin_descriptors() {
+    let test = WebStorageTest::new();
+    let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+
+    assert_eq!(test.length(WebStorageType::Local, &origin), 0);
+    assert_eq!(test.key(WebStorageType::Local, &origin, 0), None);
+    assert!(test.keys(WebStorageType::Local, &origin).is_empty());
+    assert_eq!(test.get_item(WebStorageType::Local, &origin, "foo"), None);
+    assert_eq!(
+        test.remove_item(WebStorageType::Local, &origin, "foo"),
+        None
+    );
+    assert!(!test.clear(WebStorageType::Local, &origin));
+
+    let descriptors = test.threads().webstorage_origins(WebStorageType::Local);
+    assert!(descriptors.is_empty());
+}
+
+#[test]
+fn estimate_reflects_local_storage_usage() {
+    let test = WebStorageTest::new();
+    let threads = test.threads();
+    let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+    let usage = || {
+        let (callback, receiver) = GenericCallback::new_blocking().unwrap();
+        threads.estimate(origin.clone(), callback).unwrap();
+        receiver.recv().unwrap().unwrap().0
+    };
+
+    assert_eq!(usage(), 0);
+
+    test.set_item(WebStorageType::Local, &origin, "foo", "bar")
+        .unwrap();
+    assert!(usage() > 0);
+
+    threads.clear_webstorage_for_sites(WebStorageType::Local, &["example.com"]);
+    assert_eq!(usage(), 0);
 }

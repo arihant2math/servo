@@ -35,21 +35,16 @@ fn new_storage_thread_group(
     mem_profiler_chan: MemProfilerChan,
 ) -> StorageThreads {
     let label = storage_thread_type.label();
-    // IndexedDB needs to write to disk even when private storage is activated, so the private
-    // `DataDirectory` is passed here when creating a private storage thread group.
+    // IndexedDB and localStorage need to write to disk even when private storage is activated, so
+    // the private `DataDirectory` is passed here when creating a private storage thread group.
     let client_storage: ClientStorageThreadHandle =
         ClientStorageThreadFactory::new(storage_directory);
     let idb: GenericSender<IndexedDBThreadMsg> = IndexedDBThreadFactory::new(
         mem_profiler_chan.clone(),
         format!("indexedDB-reporter-{label}"),
     );
-
-    let storage_dir = match storage_thread_type {
-        StorageThreadType::Public => Some(storage_directory.path()),
-        StorageThreadType::Private => None,
-    };
     let web_storage: GenericSender<WebStorageThreadMsg> = WebStorageThreadFactory::new(
-        storage_dir,
+        client_storage.clone(),
         mem_profiler_chan,
         format!("storage-reporter-{label}"),
     );

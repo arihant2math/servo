@@ -3100,21 +3100,6 @@ where
             }
         }
 
-        debug!("Exiting public client storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.public_storage_threads,
-            ClientStorageThreadMessage::Exit(public_client_storage_generic_sender),
-        ) {
-            warn!("Exit public client storage thread failed ({})", e);
-        }
-        debug!("Exiting private client storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.private_storage_threads,
-            ClientStorageThreadMessage::Exit(private_client_storage_generic_sender),
-        ) {
-            warn!("Exit private client storage thread failed ({})", e);
-        }
-
         debug!("Exiting public cache storage thread.");
         if let Err(e) = generic_channel::GenericSend::send(
             &self.public_storage_threads,
@@ -3234,12 +3219,6 @@ where
         if let Err(e) = core_ipc_receiver.recv() {
             warn!("Exit resource thread failed ({:?})", e);
         }
-        if let Err(e) = public_client_storage_generic_receiver.recv() {
-            warn!("Exit public client storage thread failed ({:?})", e);
-        }
-        if let Err(e) = private_client_storage_generic_receiver.recv() {
-            warn!("Exit private client storage thread failed ({:?})", e);
-        }
         if let Err(e) = private_cache_storage_generic_receiver.recv() {
             warn!("Exit private cache storage thread failed ({:?})", e);
         }
@@ -3257,6 +3236,28 @@ where
         }
         if let Err(e) = private_web_storage_generic_receiver.recv() {
             warn!("Exit private web storage thread failed ({:?})", e);
+        }
+
+        // The other storage threads use client storage, so it must exit after them.
+        debug!("Exiting public client storage thread.");
+        if let Err(e) = generic_channel::GenericSend::send(
+            &self.public_storage_threads,
+            ClientStorageThreadMessage::Exit(public_client_storage_generic_sender),
+        ) {
+            warn!("Exit public client storage thread failed ({})", e);
+        }
+        debug!("Exiting private client storage thread.");
+        if let Err(e) = generic_channel::GenericSend::send(
+            &self.private_storage_threads,
+            ClientStorageThreadMessage::Exit(private_client_storage_generic_sender),
+        ) {
+            warn!("Exit private client storage thread failed ({})", e);
+        }
+        if let Err(e) = public_client_storage_generic_receiver.recv() {
+            warn!("Exit public client storage thread failed ({:?})", e);
+        }
+        if let Err(e) = private_client_storage_generic_receiver.recv() {
+            warn!("Exit private client storage thread failed ({:?})", e);
         }
 
         debug!("Shutting-down IPC router thread in constellation.");

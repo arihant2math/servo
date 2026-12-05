@@ -38,7 +38,8 @@ impl ClientStorageThreadHandle {
             origin,
             sender,
         };
-        self.sender.send(message).unwrap();
+        // On failure the reply sender is dropped, so the receiver reports the error.
+        let _ = self.sender.send(message);
         receiver
     }
 
@@ -53,7 +54,7 @@ impl ClientStorageThreadHandle {
             name,
             sender,
         };
-        self.sender.send(message).unwrap();
+        let _ = self.sender.send(message);
         receiver
     }
 
@@ -68,7 +69,37 @@ impl ClientStorageThreadHandle {
             name,
             sender,
         };
-        self.sender.send(message).unwrap();
+        let _ = self.sender.send(message);
+        receiver
+    }
+
+    pub fn get_database(
+        &self,
+        bottle_id: i64,
+        name: String,
+    ) -> GenericReceiver<Result<Option<PathBuf>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let message = ClientStorageThreadMessage::GetDatabase {
+            bottle_id,
+            name,
+            sender,
+        };
+        let _ = self.sender.send(message);
+        receiver
+    }
+
+    pub fn list_origins(
+        &self,
+        storage_type: StorageType,
+        storage_identifier: StorageIdentifier,
+    ) -> GenericReceiver<Result<Vec<(String, i64)>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let message = ClientStorageThreadMessage::ListOrigins {
+            storage_type,
+            storage_identifier,
+            sender,
+        };
+        let _ = self.sender.send(message);
         receiver
     }
 
@@ -255,6 +286,19 @@ pub enum ClientStorageThreadMessage {
         bottle_id: i64,
         name: String,
         sender: GenericSender<Result<(), String>>,
+    },
+    /// Looks up an existing database without creating it.
+    GetDatabase {
+        bottle_id: i64,
+        name: String,
+        sender: GenericSender<Result<Option<PathBuf>, String>>,
+    },
+    /// Lists the origins, with their bottle ids, which have at least one database in the
+    /// bottles identified by `storage_identifier`.
+    ListOrigins {
+        storage_type: StorageType,
+        storage_identifier: StorageIdentifier,
+        sender: GenericSender<Result<Vec<(String, i64)>, String>>,
     },
     Persisted {
         origin: ImmutableOrigin,

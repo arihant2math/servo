@@ -306,3 +306,132 @@ fn test_storage_manager_operations_fail_for_opaque_origins() {
     handle.estimate(origin, cb).unwrap();
     assert!(rx.recv().unwrap().is_err());
 }
+
+#[test]
+fn test_obtain_bottle_map_fails_for_opaque_origins() {
+    install_test_namespace();
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
+
+    let origin = ServoUrl::parse("data:text/plain,hello").unwrap().origin();
+    let result = handle
+        .obtain_a_storage_bottle_map(
+            StorageType::Local,
+            None,
+            StorageIdentifier::LocalStorage,
+            origin,
+        )
+        .recv()
+        .unwrap();
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_get_database() {
+    install_test_namespace();
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
+
+    let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+    let bottle_id = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        None,
+        StorageIdentifier::LocalStorage,
+        origin,
+    )
+    .bottle_id;
+    let get_database = || {
+        handle
+            .get_database(bottle_id, "test".to_owned())
+            .recv()
+            .unwrap()
+            .unwrap()
+    };
+
+    assert_eq!(get_database(), None);
+    let registry = open_registry(&storage_directory);
+    let database_count: i64 = registry
+        .query_row("SELECT COUNT(*) FROM databases;", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(database_count, 0);
+    assert!(
+        !storage_directory
+            .subdirectory("client-storage-v1")
+            .join("bottles")
+            .exists()
+    );
+
+    let (path, _created) = handle
+        .create_database(bottle_id, "test".to_owned())
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(get_database(), Some(path));
+
+    handle
+        .delete_database(bottle_id, "test".to_owned())
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(get_database(), None);
+}
+
+#[test]
+fn test_list_origins() {
+    install_test_namespace();
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
+
+    let list_origins = |storage_identifier| {
+        handle
+            .list_origins(StorageType::Local, storage_identifier)
+            .recv()
+            .unwrap()
+            .unwrap()
+    };
+    let origin_a = ServoUrl::parse("https://a.example").unwrap().origin();
+    let origin_b = ServoUrl::parse("https://b.example").unwrap().origin();
+
+    // Obtaining a bottle map does not create a database.
+    let bottle_a = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        None,
+        StorageIdentifier::LocalStorage,
+        origin_a.clone(),
+    )
+    .bottle_id;
+    let bottle_b = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        None,
+        StorageIdentifier::IndexedDB,
+        origin_b.clone(),
+    )
+    .bottle_id;
+    assert!(list_origins(StorageIdentifier::LocalStorage).is_empty());
+
+    for bottle_id in [bottle_a, bottle_b] {
+        handle
+            .create_database(bottle_id, "test".to_owned())
+            .recv()
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        list_origins(StorageIdentifier::LocalStorage),
+        [(origin_a.ascii_serialization().into_owned(), bottle_a)]
+    );
+    assert_eq!(
+        list_origins(StorageIdentifier::IndexedDB),
+        [(origin_b.ascii_serialization().into_owned(), bottle_b)]
+    );
+
+    handle
+        .delete_database(bottle_a, "test".to_owned())
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert!(list_origins(StorageIdentifier::LocalStorage).is_empty());
+}
