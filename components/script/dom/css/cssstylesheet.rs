@@ -314,15 +314,17 @@ impl CSSStyleSheet {
 
         let _span = profile_traits::trace_span!("ParseStylesheet").entered();
         let sheet = self.style_stylesheet();
-        let stylesheet_base_url = self
-            .stylesheet_base_url
-            .borrow()
-            .clone()
-            .unwrap_or(window.get_url());
+        let url_data = match &*self.stylesheet_base_url.borrow() {
+            Some(url) => UrlExtraData(url.get_arc()),
+            None => sheet
+                .contents(&self.style_shared_lock.read())
+                .url_data
+                .clone(),
+        };
 
         let new_contents = StylesheetContents::from_str(
             &text,
-            UrlExtraData(stylesheet_base_url.get_arc()),
+            url_data,
             Origin::Author,
             &self.style_shared_lock,
             None,
@@ -354,8 +356,23 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         window: &Window,
         proto: Option<HandleObject>,
         options: &CSSStyleSheetInit,
-    ) -> DomRoot<Self> {
+    ) -> Fallible<DomRoot<Self>> {
         let doc = window.Document();
+        let document_base_url = doc.base_url();
+
+        // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
+        // Note: The spec does not say how to resolve it. Like other engines, resolve it against
+        // the document base URL and throw a NotAllowedError if that fails.
+        let stylesheet_base_url = options
+            .baseURL
+            .as_ref()
+            .map(|url| {
+                document_base_url
+                    .join(&url.str())
+                    .map_err(|_| Error::NotAllowed(Some("Invalid baseURL".to_owned())))
+            })
+            .transpose()?;
+
         let shared_lock = doc.style_shared_author_lock().clone();
         let media = Arc::new(shared_lock.wrap(match &options.media {
             MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
@@ -364,7 +381,12 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
 
         let stylesheet = Arc::new(StyleStyleSheet::from_str(
             "",
-            UrlExtraData(window.get_url().get_arc()),
+            UrlExtraData(
+                stylesheet_base_url
+                    .as_ref()
+                    .unwrap_or(&document_base_url)
+                    .get_arc(),
+            ),
             Origin::Author,
             media,
             shared_lock,
@@ -390,15 +412,10 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             Some(&window.Document()), // constructor_document
         );
 
-        let base_url = options
-            .baseURL
-            .as_ref()
-            .and_then(|url| ServoUrl::parse(&url.str()).ok());
-        // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
-        *sheet.stylesheet_base_url.safe_borrow_mut(cx) = base_url;
+        *sheet.stylesheet_base_url.safe_borrow_mut(cx) = stylesheet_base_url;
 
         // Step 14. Return sheet.
-        sheet
+        Ok(sheet)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>

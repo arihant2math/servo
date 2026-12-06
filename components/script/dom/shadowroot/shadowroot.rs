@@ -186,8 +186,17 @@ impl ShadowRoot {
         &self.document
     }
 
+    /// Returns the number of [document or shadow root CSS style sheets], which excludes
+    /// the constructed stylesheets ordered after them.
+    ///
+    /// [document or shadow root CSS style sheets]: https://drafts.csswg.org/cssom/#documentorshadowroot-document-or-shadow-root-css-style-sheets
     pub(crate) fn stylesheet_count(&self) -> usize {
-        self.author_styles.borrow().stylesheets.len()
+        self.author_styles
+            .borrow()
+            .stylesheets
+            .iter()
+            .take_while(|sheet| !sheet.owner.is_constructed())
+            .count()
     }
 
     pub(crate) fn stylesheet_at(
@@ -199,6 +208,7 @@ impl ShadowRoot {
 
         stylesheets
             .get(index)
+            .filter(|s| !s.owner.is_constructed())
             .and_then(|s| s.owner.get_cssom_object(cx))
     }
 
