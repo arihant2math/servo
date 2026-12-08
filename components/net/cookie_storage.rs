@@ -20,20 +20,19 @@ use net_traits::pub_domains::reg_suffix;
 use net_traits::{
     CookieAsyncResponse, CookieChange, CookieChangeType, CookieData, CookieSource, SiteDescriptor,
 };
-use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::CookieStoreId;
 use servo_url::ServoUrl;
 
 use crate::cookie::ServoCookie;
+use crate::network_storage::{NetworkStorageHandle, StorageOp};
 
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+#[derive(Clone, Debug, MallocSizeOf)]
 pub struct CookieStorage {
-    version: u32,
-    cookies_map: HashMap<String, Vec<ServoCookie>>,
+    pub(crate) cookies_map: HashMap<String, Vec<ServoCookie>>,
     max_per_host: usize,
-    #[serde(skip)]
     listeners: HashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>,
+    pub(crate) storage: Option<NetworkStorageHandle>,
 }
 
 struct ServoCookieChange {
@@ -50,10 +49,10 @@ pub enum RemoveCookieError {
 impl CookieStorage {
     pub fn new(max_cookies: usize) -> CookieStorage {
         CookieStorage {
-            version: 1,
             cookies_map: HashMap::new(),
             max_per_host: max_cookies,
             listeners: HashMap::new(),
+            storage: None,
         }
     }
 
@@ -112,7 +111,7 @@ impl CookieStorage {
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.3
-    pub fn remove(
+    fn remove(
         &mut self,
         cookie: &ServoCookie,
         url: &ServoUrl,
@@ -182,9 +181,13 @@ impl CookieStorage {
                     cookie.set_expiry_time_in_past();
                 }
             }
+            if let Some(storage) = &self.storage {
+                storage.send(StorageOp::DeleteCookiesForHost(site.clone()));
+            }
         }
     }
 
+    /// Session cookies are never persisted, so this does not touch the network storage.
     pub fn clear_session_cookies(&mut self) {
         self.cookies_map
             .values_mut()
@@ -201,8 +204,14 @@ impl CookieStorage {
                     cookie.set_expiry_time_in_past();
                 }
             }
+            if let Some(storage) = &self.storage {
+                storage.send(StorageOp::DeleteCookiesForHost(domain));
+            }
         } else {
             self.cookies_map.clear();
+            if let Some(storage) = &self.storage {
+                storage.send(StorageOp::ClearCookies);
+            }
         }
     }
 
@@ -211,6 +220,9 @@ impl CookieStorage {
         if let Some(cookies) = self.cookies_map.get_mut(&domain) {
             for cookie in cookies.iter_mut() {
                 if cookie.cookie.name() == name {
+                    if let Some(storage) = &self.storage {
+                        storage.delete_cookie(cookie);
+                    }
                     cookie.set_expiry_time_in_past();
                 }
             }
@@ -233,6 +245,14 @@ impl CookieStorage {
         if let Some(old_cookie) = &old_cookie {
             // Step 11.3
             cookie.creation_time = old_cookie.creation_time;
+
+            // Unless the new cookie replaces it in the network storage, the old one must not
+            // outlive this session.
+            if let Some(storage) = &self.storage &&
+                (!cookie.persistent || is_cookie_expired(&cookie))
+            {
+                storage.delete_cookie(old_cookie);
+            }
         }
 
         // An already-expired cookie is never stored. Setting one is how cookies are deleted, and the
@@ -259,7 +279,7 @@ impl CookieStorage {
 
         if cookies.len() == self.max_per_host {
             let old_len = cookies.len();
-            changes.extend(evict_expired_cookies(cookies));
+            changes.extend(evict_expired_cookies(cookies, self.storage.as_ref()));
 
             // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt
             if cookies.len() == old_len {
@@ -268,6 +288,9 @@ impl CookieStorage {
                 else {
                     return;
                 };
+                if let Some(storage) = &self.storage {
+                    storage.delete_cookie(&evicted);
+                }
 
                 // https://cookiestore.spec.whatwg.org/#cookie-change
                 // > A cookie which is otherwise evicted or removed is considered deleted
@@ -295,6 +318,9 @@ impl CookieStorage {
             });
         }
 
+        if let Some(storage) = &self.storage {
+            storage.upsert_cookie(&cookie);
+        }
         cookies.push(cookie);
 
         // https://cookiestore.spec.whatwg.org/#ref-for-process-cookie-changes
@@ -321,7 +347,7 @@ impl CookieStorage {
         let domain = reg_host(url.host_str().unwrap_or(""));
         if let Entry::Occupied(mut entry) = self.cookies_map.entry(domain) {
             let cookies = entry.get_mut();
-            let expired = evict_expired_cookies(cookies);
+            let expired = evict_expired_cookies(cookies, self.storage.as_ref());
             if cookies.is_empty() {
                 entry.remove_entry();
             }
@@ -338,7 +364,7 @@ impl CookieStorage {
         let expired: Vec<_> = self
             .cookies_map
             .values_mut()
-            .flat_map(evict_expired_cookies)
+            .flat_map(|cookies| evict_expired_cookies(cookies, self.storage.as_ref()))
             .collect();
         self.cookies_map.retain(|_, cookies| !cookies.is_empty());
 
@@ -416,7 +442,8 @@ impl CookieStorage {
                 CookieStorage::cookie_comparator(a, b)
             })
             .map(|c| {
-                // Update the last-access-time of each cookie in the cookie-list to the current date and time
+                // Update the last-access-time of each cookie in the cookie-list to the current date and time.
+                // NOTE: This is deliberately not persisted, to avoid writing on every read.
                 c.touch();
                 c.cookie.clone()
             })
@@ -450,7 +477,7 @@ fn observable_changes(url: &ServoUrl, changes: &[ServoCookieChange]) -> Vec<Cook
         .collect()
 }
 
-fn reg_host(url: &str) -> String {
+pub(crate) fn reg_host(url: &str) -> String {
     let host_for_ip_parse = url
         .strip_prefix('[')
         .and_then(|url| url.strip_suffix(']'))
@@ -481,9 +508,17 @@ fn evict_one_cookie(is_secure_cookie: bool, cookies: &mut Vec<ServoCookie>) -> O
     Some(cookies.remove(index))
 }
 
-fn evict_expired_cookies(cookies: &mut Vec<ServoCookie>) -> Vec<ServoCookieChange> {
+fn evict_expired_cookies(
+    cookies: &mut Vec<ServoCookie>,
+    storage: Option<&NetworkStorageHandle>,
+) -> Vec<ServoCookieChange> {
     cookies
         .extract_if(.., |c| is_cookie_expired(c))
+        .inspect(|cookie| {
+            if let Some(storage) = storage {
+                storage.delete_cookie(cookie);
+            }
+        })
         // https://cookiestore.spec.whatwg.org/#cookie-change
         // > A cookie which is otherwise evicted or removed is considered deleted.
         .map(|cookie| ServoCookieChange {

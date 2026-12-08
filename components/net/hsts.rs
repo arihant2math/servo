@@ -17,12 +17,13 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::IncludeSubdomains;
 use net_traits::pub_domains::reg_suffix;
-use serde::{Deserialize, Serialize};
 use servo_config::pref;
 use servo_url::{Host, ServoUrl};
 use time::UtcDateTime;
 
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+use crate::network_storage::{NetworkStorageHandle, StorageOp};
+
+#[derive(Clone, Debug, MallocSizeOf)]
 pub struct HstsEntry {
     pub host: String,
     pub include_subdomains: bool,
@@ -77,10 +78,11 @@ impl HstsEntry {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Default, MallocSizeOf)]
 pub struct HstsList {
     // Map from base domains to a list of entries that are subdomains of base domain
     pub entries_map: HashMap<String, Vec<HstsEntry>>,
+    pub(crate) storage: Option<NetworkStorageHandle>,
 }
 
 /// Represents the portion of the HSTS list that comes from the preload list
@@ -203,7 +205,7 @@ impl HstsList {
 
         let entries = self.entries_map.entry(base_domain.to_owned()).or_default();
         if !have_domain && !have_subdomain {
-            entries.push(entry);
+            entries.push(entry.clone());
         } else if !have_subdomain {
             for e in entries.iter_mut() {
                 if e.matches_domain(&entry.host) {
@@ -212,7 +214,21 @@ impl HstsList {
                 }
             }
         }
-        entries.retain(|e| !e.is_expired());
+
+        let storage = self.storage.as_ref();
+        entries.retain(|e| {
+            let expired = e.is_expired();
+            if expired && let Some(storage) = storage {
+                storage.send(StorageOp::DeleteHsts(e.host.clone()));
+            }
+            !expired
+        });
+        if !have_subdomain &&
+            let Some(storage) = storage &&
+            let Some(e) = entries.iter().find(|e| e.matches_domain(&entry.host))
+        {
+            storage.send(StorageOp::UpsertHsts(e.clone()));
+        }
     }
 
     /// Step 10 of <https://fetch.spec.whatwg.org/#concept-main-fetch>.

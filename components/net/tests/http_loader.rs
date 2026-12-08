@@ -1547,7 +1547,7 @@ fn test_if_auth_creds_not_in_url_but_in_cache_it_sets_it() {
         password: "test".to_owned(),
     };
 
-    context.state.auth_cache.write().entries.insert(
+    context.state.auth_cache.write().insert(
         url.origin().clone().ascii_serialization().into_owned(),
         auth_entry,
     );

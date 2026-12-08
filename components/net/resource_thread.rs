@@ -8,7 +8,7 @@ use std::borrow::ToOwned;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::thread;
 
@@ -41,7 +41,6 @@ use profile_traits::time::ProfilerChan;
 use rustc_hash::FxHashMap;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
     GenericSender,
@@ -67,6 +66,7 @@ use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
+use crate::network_storage::{NetworkStorage, NetworkStorageHandle, StorageOp};
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
 use crate::websocket_loader::create_handshake_request;
@@ -168,6 +168,7 @@ pub fn new_core_resource_thread(
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
                 backpressure_channels: Default::default(),
+                network_storage: None,
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -199,22 +200,34 @@ struct ResourceChannelManager {
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
     backpressure_channels: FxHashMap<RequestId, watch::Sender<u64>>,
+    /// The storage backing the public [`HttpState`], if it could be opened.
+    network_storage: Option<NetworkStorageHandle>,
 }
 
-/// This returns a tuple HttpState and a private HttpState.
+/// This returns a tuple HttpState and a private HttpState, along with the storage
+/// handle of the public HttpState.
 fn create_http_states(
-    storage_directory: PathBuf,
+    storage_directory: &Path,
     cache_directory: PathBuf,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-) -> (Arc<HttpState>, Arc<HttpState>) {
-    let auth_cache =
-        servo_base::read_json_from_file(&storage_directory, "auth_cache.json").unwrap_or_default();
-    let hsts_list =
-        servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
-    let cookie_jar = servo_base::read_json_from_file(&storage_directory, "cookie_jar.json")
-        .unwrap_or_else(|_| CookieStorage::new(150));
+) -> (Arc<HttpState>, Arc<HttpState>, Option<NetworkStorageHandle>) {
+    let (cookie_jar, hsts_list, auth_cache, network_storage) =
+        match NetworkStorage::open(storage_directory) {
+            Some(storage) => (
+                storage.cookie_jar,
+                storage.hsts_list,
+                storage.auth_cache,
+                Some(storage.handle),
+            ),
+            None => (
+                CookieStorage::new(150),
+                HstsList::default(),
+                AuthCache::default(),
+                None,
+            ),
+        };
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
@@ -250,7 +263,11 @@ fn create_http_states(
         embedder_proxy,
     };
 
-    (Arc::new(http_state), Arc::new(private_http_state))
+    (
+        Arc::new(http_state),
+        Arc::new(private_http_state),
+        network_storage,
+    )
 }
 
 impl ResourceChannelManager {
@@ -266,13 +283,14 @@ impl ResourceChannelManager {
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
         cache_directory: PathBuf,
     ) {
-        let (public_http_state, private_http_state) = create_http_states(
-            self.storage_directory.clone(),
+        let (public_http_state, private_http_state, network_storage) = create_http_states(
+            &self.storage_directory,
             cache_directory,
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
             embedder_proxy,
         );
+        self.network_storage = network_storage;
 
         let mut rx_set = GenericReceiverSet::new();
         let private_id = rx_set.add(private_receiver);
@@ -705,17 +723,9 @@ impl ResourceChannelManager {
                 sender.send_or_ignore(total);
             },
             CoreResourceMsg::Exit(sender) => {
-                let auth_cache = http_state.auth_cache.read();
-                servo_base::write_json_to_file(
-                    &*auth_cache,
-                    &self.storage_directory,
-                    "auth_cache.json",
-                );
-                let jar = http_state.cookie_jar.read();
-                servo_base::write_json_to_file(&*jar, &self.storage_directory, "cookie_jar.json");
-                let hsts = http_state.hsts_list.read();
-                servo_base::write_json_to_file(&*hsts, &self.storage_directory, "hsts_list.json");
-
+                if let Some(network_storage) = self.network_storage.take() {
+                    network_storage.shutdown();
+                }
                 self.resource_manager.exit();
 
                 let _ = sender.send(());
@@ -737,25 +747,32 @@ impl ResourceChannelManager {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+#[derive(Clone, Debug, MallocSizeOf)]
 pub struct AuthCacheEntry {
     pub user_name: String,
     pub password: String,
 }
 
-impl Default for AuthCache {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            entries: HashMap::new(),
-        }
-    }
+#[derive(Clone, Debug, Default, MallocSizeOf)]
+pub struct AuthCache {
+    pub(crate) entries: HashMap<String, AuthCacheEntry>,
+    pub(crate) storage: Option<NetworkStorageHandle>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
-pub struct AuthCache {
-    pub version: u32,
-    pub entries: HashMap<String, AuthCacheEntry>,
+impl AuthCache {
+    pub fn get(&self, origin: &str) -> Option<&AuthCacheEntry> {
+        self.entries.get(origin)
+    }
+
+    pub fn insert(&mut self, origin: String, entry: AuthCacheEntry) {
+        if let Some(storage) = &self.storage {
+            storage.send(StorageOp::UpsertAuth {
+                origin: origin.clone(),
+                entry: entry.clone(),
+            });
+        }
+        self.entries.insert(origin, entry);
+    }
 }
 
 #[cfg(feature = "devtools")]
