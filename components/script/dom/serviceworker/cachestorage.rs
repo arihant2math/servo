@@ -198,6 +198,8 @@ impl CacheStorage {
                 // Step 2.2: Resolve promise with cacheKeys.
                 promise.resolve_native(cx, &cache_keys);
             },
+            CacheStorageThreadResponse::MatchAllResult(_) |
+            CacheStorageThreadResponse::MatchResult(_) |
             CacheStorageThreadResponse::PutResult(_) |
             CacheStorageThreadResponse::KeysResult(_) => debug_assert!(
                 false,

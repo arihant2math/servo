@@ -515,6 +515,10 @@ impl Response {
         self.url.borrow().clone()
     }
 
+    pub(crate) fn set_body(&self, body: &ReadableStream) {
+        self.body_stream.set(Some(body));
+    }
+
     pub(crate) fn set_final_url(&self, final_url: ServoUrl) {
         *self.url.borrow_mut() = Some(final_url);
     }

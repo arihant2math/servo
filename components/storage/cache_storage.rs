@@ -37,6 +37,24 @@ trait CacheStorageEngine {
         proxy_map: &StorageProxyMap,
     ) -> Result<(), CacheStorageError<Self::Error>>;
 
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>
+    fn match_all(
+        &self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+        request: Option<&CacheRequest>,
+        options: QueryOptions,
+    ) -> Vec<CacheResponse>;
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-match>
+    fn match_response(
+        &self,
+        origin: &ImmutableOrigin,
+        cache_name: Option<&str>,
+        request: &CacheRequest,
+        options: QueryOptions,
+    ) -> Option<CacheResponse>;
+
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-put>
     fn put(
         &mut self,
@@ -362,6 +380,71 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         Ok(())
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>
+    /// The parallel steps.
+    fn match_all(
+        &self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+        request: Option<&CacheRequest>,
+        options: QueryOptions,
+    ) -> Vec<CacheResponse> {
+        let Some(cache) = self.cache(origin, cache_name) else {
+            return Vec::new();
+        };
+
+        // Step 5.1. Let responses be an empty list.
+        match request {
+            // Step 5.2. If the optional argument request is omitted, then:
+            // Step 5.2.1. For each requestResponse of the relevant request response list:
+            // Step 5.2.1.1. Add a copy of requestResponse’s response to responses.
+            None => cache
+                .list
+                .iter()
+                .map(|(_, response)| response.clone())
+                .collect(),
+            // Step 5.3. Else:
+            // Step 5.3.1. Let requestResponses be the result of running Query Cache with r and options.
+            // Step 5.3.2. For each requestResponse of requestResponses:
+            // Step 5.3.2.1. Add a copy of requestResponse’s response to responses.
+            Some(request) => cache
+                .query_cache(request, options)
+                .map(|(_, response)| response.clone())
+                .collect(),
+        }
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-match>
+    /// The parallel steps, which run <https://w3c.github.io/ServiceWorker/#dom-cache-match>
+    /// for each cache.
+    fn match_response(
+        &self,
+        origin: &ImmutableOrigin,
+        cache_name: Option<&str>,
+        request: &CacheRequest,
+        options: QueryOptions,
+    ) -> Option<CacheResponse> {
+        // Step 1. If options["cacheName"] exists, then:
+        // Step 1.1.1. For each cacheName → cache of the relevant name to cache map:
+        // Step 1.1.1.1. If options["cacheName"] matches cacheName, then resolve promise with
+        // the result of running the algorithm specified in match(request, options) of Cache.
+        // Step 2. Else:
+        // Step 2.2. For each cacheName → cache of the relevant name to cache map, resolve with
+        // the result of running match(request, options) of Cache if it is not undefined.
+        self.caches_by_origin
+            .get(origin)?
+            .iter()
+            .filter(|(name, _)| cache_name.is_none_or(|cache_name| cache_name == *name))
+            .find_map(|(_, cache)| {
+                // <https://w3c.github.io/ServiceWorker/#dom-cache-match>
+                // Step 2.4.2.1. Resolve promise with the first element of responses.
+                cache
+                    .query_cache(request, options)
+                    .next()
+                    .map(|(_, response)| response.clone())
+            })
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-put>
     /// Step 19.2.2: Invoke Batch Cache Operations with operations.
     fn put(
@@ -554,6 +637,43 @@ where
                         .is_err()
                     {
                         error!("Failed to send response to script for OpenCache message.");
+                    }
+                },
+                CacheStorageThreadMessage::MatchAll {
+                    cache_name,
+                    request,
+                    options,
+                    callback,
+                    origin,
+                } => {
+                    let responses =
+                        self.engine
+                            .match_all(&origin, &cache_name, request.as_ref(), options);
+                    if callback
+                        .send(CacheStorageThreadResponse::MatchAllResult(responses))
+                        .is_err()
+                    {
+                        error!("Failed to send response to script for MatchAll message.");
+                    }
+                },
+                CacheStorageThreadMessage::Match {
+                    cache_name,
+                    request,
+                    options,
+                    callback,
+                    origin,
+                } => {
+                    let response = self.engine.match_response(
+                        &origin,
+                        cache_name.as_deref(),
+                        &request,
+                        options,
+                    );
+                    if callback
+                        .send(CacheStorageThreadResponse::MatchResult(response))
+                        .is_err()
+                    {
+                        error!("Failed to send response to script for Match message.");
                     }
                 },
                 CacheStorageThreadMessage::Put {

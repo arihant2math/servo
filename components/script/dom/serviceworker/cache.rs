@@ -35,6 +35,8 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::fetch::request::Request;
 use crate::dom::fetch::response::Response;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::headers::Guard;
+use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::{Promise, RootedPromise, TracedPromise};
 use crate::fetch::body::BodyMixin;
 
@@ -146,6 +148,46 @@ impl Cache {
         };
         let global = self.global();
         match response {
+            // <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>
+            CacheStorageThreadResponse::MatchAllResult(responses) => {
+                // Step 5.4. For each response of responses:
+                // Step 5.4.1. If response’s type is "opaque" and cross-origin resource policy
+                // check with promise’s relevant settings object’s origin, promise’s relevant
+                // settings object, "", and response’s internal response returns blocked, then
+                // reject promise with a TypeError and abort these steps.
+                // TODO: Implement the cross-origin resource policy check.
+
+                // Step 5.5. Queue a task, on promise’s relevant settings object’s responsible
+                // event loop using the DOM manipulation task source, to perform the following steps:
+                // Note: we are inside the task.
+
+                // Step 5.5.1. Let responseList be a list.
+                // Step 5.5.2. For each response of responses:
+                // Step 5.5.2.1. Add a new Response object associated with response and a new
+                // Headers object whose guard is "immutable" to responseList.
+                let response_list: Fallible<Vec<DomRoot<Response>>> = responses
+                    .into_iter()
+                    .map(|response| response_from_cache(cx, &global, response))
+                    .collect();
+
+                // Step 5.5.3. Resolve promise with a frozen array created from responseList, in realm.
+                match response_list {
+                    Ok(response_list) => promise.resolve_native(cx, &response_list),
+                    Err(error) => promise.reject_error(cx, error),
+                }
+            },
+            // <https://w3c.github.io/ServiceWorker/#dom-cache-match>
+            CacheStorageThreadResponse::MatchResult(response) => match response {
+                // Step 2.4.1. If responses is an empty array, then:
+                // Step 2.4.1.1. Resolve promise with undefined.
+                None => promise.resolve_native(cx, &()),
+                // Step 2.4.2. Else:
+                // Step 2.4.2.1. Resolve promise with the first element of responses.
+                Some(response) => match response_from_cache(cx, &global, response) {
+                    Ok(response) => promise.resolve_native(cx, &response),
+                    Err(error) => promise.reject_error(cx, error),
+                },
+            },
             // <https://w3c.github.io/ServiceWorker/#dom-cache-put>
             CacheStorageThreadResponse::PutResult(result) => match result {
                 // Step 19.2.3.1. If errorData is null, resolve cacheJobPromise with undefined.
@@ -270,6 +312,19 @@ impl Convert<CacheResponseType> for DOMResponseType {
     }
 }
 
+impl Convert<DOMResponseType> for CacheResponseType {
+    fn convert(self) -> DOMResponseType {
+        match self {
+            CacheResponseType::Basic => DOMResponseType::Basic,
+            CacheResponseType::Cors => DOMResponseType::Cors,
+            CacheResponseType::Default => DOMResponseType::Default,
+            CacheResponseType::Error => DOMResponseType::Error,
+            CacheResponseType::Opaque => DOMResponseType::Opaque,
+            CacheResponseType::OpaqueRedirect => DOMResponseType::Opaqueredirect,
+        }
+    }
+}
+
 impl Convert<Error> for BatchCacheOperationsError {
     fn convert(self) -> Error {
         match self {
@@ -314,6 +369,29 @@ fn cache_response(cx: &mut JSContext, response: &Response) -> CacheResponse {
     }
 }
 
+/// A new Response object associated with `response` and a new Headers object whose guard is
+/// "immutable".
+fn response_from_cache(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    response: CacheResponse,
+) -> Fallible<DomRoot<Response>> {
+    let response_object = Response::new(cx, global);
+    response_object.set_type(cx, response.response_type.convert());
+    response_object.set_status(&response.status);
+    if let Some(url) = response.url {
+        response_object.set_final_url(url);
+    }
+    let headers = response_object.Headers(cx);
+    headers.set_headers(response.headers);
+    headers.set_guard(Guard::Immutable);
+    if let Some(body) = response.body {
+        let stream = ReadableStream::new_from_bytes_with_byte_reading_support(cx, global, body)?;
+        response_object.set_body(&stream);
+    }
+    Ok(response_object)
+}
+
 /// The associated request of the result of invoking the initial value of Request as
 /// constructor with `request` as its argument.
 fn construct_request(
@@ -324,7 +402,8 @@ fn construct_request(
     Request::Constructor(cx, global, None, request, &RequestInit::empty())
 }
 
-/// Step 2 of <https://w3c.github.io/ServiceWorker/#dom-cache-keys>.
+/// Step 2 of <https://w3c.github.io/ServiceWorker/#dom-cache-matchall> and
+/// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>.
 /// Returns `None` if r’s method is not `GET` and options.ignoreMethod is false.
 fn query_request(
     cx: &mut JSContext,
@@ -361,6 +440,99 @@ fn is_http_scheme(request: &CacheRequest) -> bool {
 }
 
 impl CacheMethods<crate::DomTypeHolder> for Cache {
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-match>
+    fn Match(
+        &self,
+        cx: &mut JSContext,
+        request: RequestInfo,
+        options: &CacheQueryOptions,
+    ) -> RootedPromise {
+        let global = self.global();
+
+        // Step 1. Let promise be a new promise.
+        let promise = Promise::new(cx, &global);
+
+        // Step 2. Run these substeps in parallel:
+        // Step 2.1. Let p be the result of running the algorithm specified in
+        // matchAll(request, options) method with request and options.
+        // Step 2.2. Wait until p settles.
+        // Note: the steps of matchAll are run here, and its parallel steps in the backend.
+        let options = options.convert();
+        let request = match query_request(cx, &global, request, options) {
+            Ok(Some(request)) => request,
+            // Step 2.4.1. If responses is an empty array, then:
+            // Step 2.4.1.1. Resolve promise with undefined.
+            Ok(None) => {
+                promise.resolve_native(cx, &());
+                return promise;
+            },
+            // Step 2.3. If p rejects with an exception, then:
+            // Step 2.3.1. Reject promise with that exception.
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+        let origin = global.origin().immutable().clone();
+        self.run_in_parallel(cx, &promise, |cache_name, callback| {
+            CacheStorageThreadMessage::Match {
+                cache_name: Some(cache_name),
+                request,
+                options,
+                callback,
+                origin,
+            }
+        });
+
+        // Step 3. Return promise.
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>
+    fn MatchAll(
+        &self,
+        cx: &mut JSContext,
+        request: Option<RequestInfo>,
+        options: &CacheQueryOptions,
+    ) -> RootedPromise {
+        // Step 3. Let realm be this’s relevant realm.
+        let global = self.global();
+
+        // Step 4. Let promise be a new promise.
+        let promise = Promise::new(cx, &global);
+
+        // Step 1. Let r be null.
+        // Step 2. If the optional argument request is not omitted, then:
+        let options = options.convert();
+        let r = match request.map(|request| query_request(cx, &global, request, options)) {
+            None => None,
+            Some(Ok(Some(r))) => Some(r),
+            Some(Ok(None)) => {
+                promise.resolve_native(cx, &Vec::<DomRoot<Response>>::new());
+                return promise;
+            },
+            Some(Err(error)) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+
+        // Step 5. Run these substeps in parallel:
+        let origin = global.origin().immutable().clone();
+        self.run_in_parallel(cx, &promise, |cache_name, callback| {
+            CacheStorageThreadMessage::MatchAll {
+                cache_name,
+                request: r,
+                options,
+                callback,
+                origin,
+            }
+        });
+
+        // Step 6. Return promise.
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-put>
     fn Put(&self, cx: &mut JSContext, request: RequestInfo, response: &Response) -> RootedPromise {
         let global = self.global();

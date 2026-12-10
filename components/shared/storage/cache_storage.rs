@@ -141,6 +141,23 @@ pub enum CacheStorageThreadMessage {
         proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>
+    MatchAll {
+        cache_name: String,
+        request: Option<CacheRequest>,
+        options: QueryOptions,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-match>, or
+    /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-match> if `cache_name` is `None`.
+    Match {
+        cache_name: Option<String>,
+        request: CacheRequest,
+        options: QueryOptions,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
     /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations> with "put" operations.
     Put {
         cache_name: String,
@@ -177,6 +194,8 @@ pub enum CacheStorageThreadResponse {
         result: Result<(), String>,
         cache_name: String,
     },
+    MatchAllResult(Vec<CacheResponse>),
+    MatchResult(Option<CacheResponse>),
     PutResult(Result<(), BatchCacheOperationsError>),
     KeysResult(Vec<CacheRequest>),
     DeleteCacheResult(Result<bool, String>),
