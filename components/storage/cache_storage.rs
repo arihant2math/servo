@@ -6,15 +6,15 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::thread;
 
+use http::Method;
+use http::header::{HeaderMap, HeaderName, VARY};
 use indexmap::IndexMap;
 use log::error;
-use net_traits::request::Request;
-use net_traits::response::Response;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{
-    CacheStorageError, CacheStorageThreadHandle, CacheStorageThreadMessage,
-    CacheStorageThreadResponse,
+    CacheRequest, CacheResponse, CacheStorageError, CacheStorageThreadHandle,
+    CacheStorageThreadMessage, CacheStorageThreadResponse, QueryOptions, vary_field_values,
 };
 use storage_traits::client_storage::StorageProxyMap;
 
@@ -36,12 +36,14 @@ trait CacheStorageEngine {
         proxy_map: &StorageProxyMap,
     ) -> Result<(), CacheStorageError<Self::Error>>;
 
-    /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     fn keys(
-        &mut self,
-        origin: ImmutableOrigin,
+        &self,
+        origin: &ImmutableOrigin,
         cache_name: &str,
-    ) -> Result<Vec<String>, CacheStorageError<Self::Error>>;
+        request: Option<&CacheRequest>,
+        options: QueryOptions,
+    ) -> Vec<CacheRequest>;
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
     fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String>;
@@ -56,15 +58,117 @@ trait CacheStorageEngine {
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-request-response-list>
+#[derive(Clone, Default)]
 pub struct RequestResponseList {
     /// A list of tuples consisting of a request (a request) and a response (a response)
-    pub list: Vec<(Request, Response)>,
+    pub list: Vec<(CacheRequest, CacheResponse)>,
+}
+
+/// The combined value given `name` and `headers`, or `None` if `headers` does not contain `name`.
+fn combined_value(name: &str, headers: &HeaderMap) -> Option<Vec<u8>> {
+    let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+    let mut values = headers.get_all(name).iter().peekable();
+    values.peek()?;
+    Some(
+        values
+            .map(|value| value.as_bytes())
+            .collect::<Vec<_>>()
+            .join(&b", "[..]),
+    )
+}
+
+/// <https://w3c.github.io/ServiceWorker/#request-matches-cached-item>
+fn request_matches_cached_item(
+    request_query: &CacheRequest,
+    request: &CacheRequest,
+    response: Option<&CacheResponse>,
+    options: QueryOptions,
+) -> bool {
+    // Step 1. If options["ignoreMethod"] is false and request’s method is not `GET`, return false.
+    if !options.ignore_method && request.method != Method::GET {
+        return false;
+    }
+
+    // Step 2. Let queryURL be requestQuery’s url.
+    let mut query_url = request_query.url.clone();
+
+    // Step 3. Let cachedURL be request’s url.
+    let mut cached_url = request.url.clone();
+
+    // Step 4. If options["ignoreSearch"] is true, then:
+    if options.ignore_search {
+        // Step 4.1. Set cachedURL’s query to the empty string.
+        cached_url.as_mut_url().set_query(Some(""));
+
+        // Step 4.2. Set queryURL’s query to the empty string.
+        query_url.as_mut_url().set_query(Some(""));
+    }
+
+    // Step 5. If queryURL does not equal cachedURL with the exclude fragment flag set, then return false.
+    if !query_url.is_equal_excluding_fragments(&cached_url) {
+        return false;
+    }
+
+    // Step 6. If response is null, options["ignoreVary"] is true, or response’s header list
+    // does not contain `Vary`, then return true.
+    let Some(response) = response else {
+        return true;
+    };
+    if options.ignore_vary || !response.headers.contains_key(VARY) {
+        return true;
+    }
+
+    // Step 7. Let fieldValues be the list containing the elements corresponding to the
+    // field-values of the Vary header for the value of the header with name `Vary`.
+    // Step 8. For each fieldValue in fieldValues:
+    // Step 8.1. If fieldValue matches "*", or the combined value given fieldValue and request’s
+    // header list does not match the combined value given fieldValue and requestQuery’s header
+    // list, then return false.
+    // Step 9. Return true.
+    vary_field_values(&response.headers).all(|field_value| {
+        field_value != "*" &&
+            combined_value(field_value, &request.headers) ==
+                combined_value(field_value, &request_query.headers)
+    })
+}
+
+impl RequestResponseList {
+    /// <https://w3c.github.io/ServiceWorker/#query-cache>
+    /// Note: returns the matching entries rather than copies of them.
+    fn query_cache<'a>(
+        &'a self,
+        request_query: &'a CacheRequest,
+        options: QueryOptions,
+    ) -> impl Iterator<Item = &'a (CacheRequest, CacheResponse)> {
+        // Step 5. For each requestResponse of storage:
+        // Step 5.1. Let cachedRequest be requestResponse’s request.
+        // Step 5.2. Let cachedResponse be requestResponse’s response.
+        // Step 5.3. If Request Matches Cached Item with requestQuery, cachedRequest,
+        // cachedResponse, and options returns true, then add requestResponse to resultList.
+        self.list
+            .iter()
+            .filter(move |(cached_request, cached_response)| {
+                request_matches_cached_item(
+                    request_query,
+                    cached_request,
+                    Some(cached_response),
+                    options,
+                )
+            })
+    }
 }
 
 pub struct MemCacheStorageEngine {
     /// “A name to cache map is an ordered map”
     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
     caches_by_origin: HashMap<ImmutableOrigin, IndexMap<String, RequestResponseList>>,
+}
+
+impl MemCacheStorageEngine {
+    /// <https://w3c.github.io/ServiceWorker/#dfn-relevant-request-response-list>
+    fn cache(&self, origin: &ImmutableOrigin, cache_name: &str) -> Option<&RequestResponseList> {
+        self.caches_by_origin.get(origin)?.get(cache_name)
+    }
 }
 
 impl CacheStorageEngine for MemCacheStorageEngine {
@@ -105,7 +209,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         }
 
         // Step 2.2: Let cache be a new request response list.
-        let cache = RequestResponseList { list: Vec::new() };
+        let cache = RequestResponseList::default();
 
         // Step 2.3: Set the relevant name to cache map[cacheName] to cache.
         // If this cache write operation failed due to exceeding the granted quota limit,
@@ -131,34 +235,38 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         Ok(())
     }
 
-    /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     /// The parallel steps.
     fn keys(
-        &mut self,
-        origin: ImmutableOrigin,
+        &self,
+        origin: &ImmutableOrigin,
         cache_name: &str,
-    ) -> Result<Vec<String>, CacheStorageError<Self::Error>> {
-        // Step 5.1: Let requests be an empty list.
-        let mut requests: Vec<String> = Vec::new();
-
-        // Step 5.2: If the optional argument request is omitted, then:
-        // Step 5.2.1: For each requestResponse of the relevant request response list:
-        let Some(relevant_cache) = self
-            .caches_by_origin
-            .get(&origin)
-            .and_then(|caches| caches.get(cache_name))
-        else {
-            return Err(CacheStorageError::Internal(()));
+        request: Option<&CacheRequest>,
+        options: QueryOptions,
+    ) -> Vec<CacheRequest> {
+        let Some(cache) = self.cache(origin, cache_name) else {
+            return Vec::new();
         };
-        // Step 5.2.2: Add requestResponse’s request to requests.
-        for (request, _response) in &relevant_cache.list {
-            requests.push(request.url().to_string());
+
+        // Step 5.1. Let requests be an empty list.
+        match request {
+            // Step 5.2. If the optional argument request is omitted, then:
+            // Step 5.2.1. For each requestResponse of the relevant request response list:
+            // Step 5.2.1.1. Add requestResponse’s request to requests.
+            None => cache
+                .list
+                .iter()
+                .map(|(request, _)| request.clone())
+                .collect(),
+            // Step 5.3. Else:
+            // Step 5.3.1. Let requestResponses be the result of running Query Cache with r and options.
+            // Step 5.3.2. For each requestResponse of requestResponses:
+            // Step 5.3.2.1. Add requestResponse’s request to requests.
+            Some(request) => cache
+                .query_cache(request, options)
+                .map(|(request, _)| request.clone())
+                .collect(),
         }
-
-        // Step 5.3: Else:
-        // Note: implementing this steps depends on Query Cache; todo.
-
-        Ok(requests)
     }
 
     fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String> {
@@ -305,14 +413,16 @@ where
                 },
                 CacheStorageThreadMessage::Keys {
                     cache_name,
+                    request,
+                    options,
                     callback,
                     origin,
                 } => {
-                    let result = self.engine.keys(origin.clone(), &cache_name);
+                    let requests =
+                        self.engine
+                            .keys(&origin, &cache_name, request.as_ref(), options);
                     if callback
-                        .send(CacheStorageThreadResponse::KeysResult(
-                            result.map_err(|e| format!("{:?}", e)),
-                        ))
+                        .send(CacheStorageThreadResponse::KeysResult(requests))
                         .is_err()
                     {
                         error!("Failed to send response to script for Keys message.");

@@ -4,16 +4,81 @@
 
 use std::ops::{Deref, DerefMut};
 
+use http::header::VARY;
+use http::{HeaderMap, Method};
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::http_status::HttpStatus;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
-use servo_url::ImmutableOrigin;
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::client_storage::StorageProxyMap;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CacheStorageError<T> {
     Internal(T),
+}
+
+/// The request of an entry in a
+/// <https://w3c.github.io/ServiceWorker/#dfn-request-response-list>.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CacheRequest {
+    pub url: ServoUrl,
+    #[serde(
+        deserialize_with = "::hyper_serde::deserialize",
+        serialize_with = "::hyper_serde::serialize"
+    )]
+    pub method: Method,
+    #[serde(
+        deserialize_with = "::hyper_serde::deserialize",
+        serialize_with = "::hyper_serde::serialize"
+    )]
+    pub headers: HeaderMap,
+}
+
+/// <https://fetch.spec.whatwg.org/#concept-response-type>
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum CacheResponseType {
+    Basic,
+    Cors,
+    Default,
+    Error,
+    Opaque,
+    OpaqueRedirect,
+}
+
+/// The response of an entry in a
+/// <https://w3c.github.io/ServiceWorker/#dfn-request-response-list>.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CacheResponse {
+    pub response_type: CacheResponseType,
+    pub url: Option<ServoUrl>,
+    pub status: HttpStatus,
+    #[serde(
+        deserialize_with = "::hyper_serde::deserialize",
+        serialize_with = "::hyper_serde::serialize"
+    )]
+    pub headers: HeaderMap,
+    #[serde(with = "serde_bytes")]
+    pub body: Option<Vec<u8>>,
+}
+
+/// <https://w3c.github.io/ServiceWorker/#dictdef-cachequeryoptions>
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct QueryOptions {
+    pub ignore_search: bool,
+    pub ignore_method: bool,
+    pub ignore_vary: bool,
+}
+
+/// The field-values of the `Vary` header in `headers`.
+pub fn vary_field_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -69,9 +134,11 @@ pub enum CacheStorageThreadMessage {
         proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
-    /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     Keys {
         cache_name: String,
+        request: Option<CacheRequest>,
+        options: QueryOptions,
         callback: GenericCallback<CacheStorageThreadResponse>,
         origin: ImmutableOrigin,
     },
@@ -96,7 +163,7 @@ pub enum CacheStorageThreadResponse {
         result: Result<(), String>,
         cache_name: String,
     },
-    KeysResult(Result<Vec<String>, String>),
+    KeysResult(Vec<CacheRequest>),
     DeleteCacheResult(Result<bool, String>),
     CacheNames(Vec<String>),
 }

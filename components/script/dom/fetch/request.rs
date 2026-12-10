@@ -9,7 +9,7 @@ use bytes::Bytes;
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use http::Method as HttpMethod;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use http::method::InvalidMethod;
 use js::context::JSContext;
 use js::gc::HandleValue;
@@ -93,6 +93,27 @@ impl Request {
             global,
             proto,
         )
+    }
+
+    /// Creates a Request whose request has the given url, method and header list, with a
+    /// Headers object whose guard is "immutable".
+    pub(crate) fn new_immutable(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        url: ServoUrl,
+        method: HttpMethod,
+        headers: HeaderMap,
+    ) -> DomRoot<Request> {
+        let request = Request::new(cx, global, None, url, None /* state */);
+        {
+            let mut inner_request = request.request.borrow_mut();
+            inner_request.method = method;
+            inner_request.headers = headers.clone();
+        }
+        let request_headers = request.Headers(cx);
+        request_headers.set_headers(headers);
+        request_headers.set_guard(Guard::Immutable);
+        request
     }
 
     fn from_net_request(

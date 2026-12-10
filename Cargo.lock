@@ -9731,6 +9731,7 @@ dependencies = [
 name = "servo-storage"
 version = "0.9.0"
 dependencies = [
+ "http",
  "indexmap 2.14.2",
  "libc",
  "log",
@@ -9760,10 +9761,14 @@ dependencies = [
 name = "servo-storage-traits"
 version = "0.9.0"
 dependencies = [
+ "http",
  "malloc_size_of_derive",
  "serde",
+ "serde_bytes",
  "servo-base",
+ "servo-hyper-serde",
  "servo-malloc-size-of",
+ "servo-net-traits",
  "servo-profile-traits",
  "servo-url",
  "uuid",

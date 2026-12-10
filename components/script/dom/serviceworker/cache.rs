@@ -5,19 +5,24 @@
 use std::collections::VecDeque;
 
 use dom_struct::dom_struct;
+use http::Method;
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
-use servo_url::ServoUrl;
-use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
+use storage_traits::cache_storage::{
+    CacheRequest, CacheStorageThreadMessage, CacheStorageThreadResponse, QueryOptions,
+};
 
+use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::CacheBinding::CacheMethods;
+use crate::dom::bindings::codegen::Bindings::RequestBinding::{
+    RequestInfo, RequestInit, RequestMethods,
+};
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
-use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
-use crate::dom::bindings::error::Error;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::DOMString;
@@ -89,81 +94,146 @@ impl Cache {
         callback
     }
 
+    /// Run the parallel steps of an operation in the backend; `promise` is settled with the
+    /// result in `handle_response`.
+    fn run_in_parallel(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        message: impl FnOnce(
+            String,
+            GenericCallback<CacheStorageThreadResponse>,
+        ) -> CacheStorageThreadMessage,
+    ) {
+        let message = message(self.name.to_string(), self.get_or_setup_callback());
+        if self.global().storage_threads().send(message).is_err() {
+            promise.reject_error(
+                cx,
+                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+            );
+            return;
+        }
+
+        self.pending_promises
+            .borrow_mut()
+            .push_back(promise.to_traced());
+    }
+
     fn handle_response(&self, cx: &mut JSContext, response: Option<CacheStorageThreadResponse>) {
-        let response = match response {
-            Some(response) => response,
-            None => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    error!("No pending promise for Cache response.");
-                    return;
-                };
-                promise.reject_error(
-                    cx,
-                    Error::Operation(Some("No response from Cache backend.".to_string())),
-                );
-                return;
-            },
+        let Some(promise) = self
+            .pending_promises
+            .borrow_mut()
+            .pop_front()
+            .map(|promise| promise.root(cx))
+        else {
+            error!("No pending promise for Cache response.");
+            return;
         };
+        let Some(response) = response else {
+            promise.reject_error(
+                cx,
+                Error::Operation(Some("No response from Cache backend.".to_string())),
+            );
+            return;
+        };
+        let global = self.global();
         match response {
-            // <https://w3c.github.io/ServiceWorker/#cache-keys>
-            CacheStorageThreadResponse::KeysResult(results) => {
-                // Step 5.4: Queue a task,
-                // on promise’s relevant settings object’s responsible event loop using the DOM manipulation task source,
-                // to perform the following steps:
+            // <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
+            CacheStorageThreadResponse::KeysResult(requests) => {
+                // Step 5.4. Queue a task, on promise’s relevant settings object’s responsible
+                // event loop using the DOM manipulation task source, to perform the following steps:
                 // Note: we are inside the task.
 
-                // Step 5.4.1: Let requestList be a list.
-                let mut request_list: Vec<DomRoot<Request>> = Vec::new();
+                // Step 5.4.1. Let requestList be a list.
+                // Step 5.4.2. For each request of requests:
+                // Step 5.4.2.1. Add a new Request object associated with request and a new
+                // associated Headers object whose guard is "immutable" to requestList.
+                let request_list: Vec<DomRoot<Request>> = requests
+                    .into_iter()
+                    .map(|request| {
+                        Request::new_immutable(
+                            cx,
+                            &global,
+                            request.url,
+                            request.method,
+                            request.headers,
+                        )
+                    })
+                    .collect();
 
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(false, "No pending promise for Cache KeysResult response.");
-                    return;
-                };
-
-                // Step 5.4.2: For each request of requests:
-                // Step 5.4.2.1: Add a new Request object associated with request
-                // and a new associated Headers object whose guard is "immutable" to requestList.
-                for url in results.unwrap_or_default() {
-                    let Ok(url) = ServoUrl::parse(&url) else {
-                        promise.reject_error(cx, Error::Type(c"Invalid URL".to_owned()));
-                        return;
-                    };
-                    let request =
-                        Request::new(cx, &self.global(), None, url, None /* state */);
-                    // TODO: associate request with a header.
-                    request_list.push(request);
-                }
-
-                // Step 5.4.3: Resolve promise with a frozen array created from requestList, in realm.
+                // Step 5.4.3. Resolve promise with a frozen array created from requestList, in realm.
                 promise.resolve_native(cx, &request_list);
             },
-            CacheStorageThreadResponse::DeleteCacheResult(_result) => debug_assert!(
-                false,
-                "Unexpected DeleteCacheResult response in Cache handle_response."
-            ),
-            CacheStorageThreadResponse::HasCacheResult(_result) => debug_assert!(
-                false,
-                "Unexpected HasCacheResult response in Cache handle_response."
-            ),
-            CacheStorageThreadResponse::OpenCacheResult { .. } => debug_assert!(
-                false,
-                "Unexpected OpenCacheResult response in Cache handle_response."
-            ),
+            CacheStorageThreadResponse::DeleteCacheResult(_) |
+            CacheStorageThreadResponse::HasCacheResult(_) |
+            CacheStorageThreadResponse::OpenCacheResult { .. } |
             CacheStorageThreadResponse::CacheNames(_) => debug_assert!(
                 false,
-                "Unexpected CacheNames response in Cache handle_response."
+                "Unexpected CacheStorage response in Cache handle_response."
             ),
         }
+    }
+}
+
+impl Convert<QueryOptions> for &CacheQueryOptions {
+    fn convert(self) -> QueryOptions {
+        QueryOptions {
+            ignore_search: self.ignoreSearch,
+            ignore_method: self.ignoreMethod,
+            ignore_vary: self.ignoreVary,
+        }
+    }
+}
+
+/// The request of `request`, as stored in a request response list.
+fn cache_request(cx: &mut JSContext, request: &Request) -> CacheRequest {
+    let inner_request = request.request();
+    CacheRequest {
+        url: inner_request.url(),
+        method: inner_request.method.clone(),
+        headers: request.Headers(cx).get_headers_list(),
+    }
+}
+
+/// The associated request of the result of invoking the initial value of Request as
+/// constructor with `request` as its argument.
+fn construct_request(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    request: RequestInfo,
+) -> Fallible<DomRoot<Request>> {
+    Request::Constructor(cx, global, None, request, &RequestInit::empty())
+}
+
+/// Step 2 of <https://w3c.github.io/ServiceWorker/#dom-cache-keys>.
+/// Returns `None` if r’s method is not `GET` and options.ignoreMethod is false.
+fn query_request(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    request: RequestInfo,
+    options: QueryOptions,
+) -> Fallible<Option<CacheRequest>> {
+    match request {
+        // Step 2.1. If request is a Request object, then:
+        RequestInfo::Request(request) => {
+            // Step 2.1.1. Set r to request’s request.
+            let r = cache_request(cx, &request);
+
+            // Step 2.1.2. If r’s method is not `GET` and options.ignoreMethod is false,
+            // return a promise resolved with an empty array.
+            if r.method != Method::GET && !options.ignore_method {
+                return Ok(None);
+            }
+            Ok(Some(r))
+        },
+        // Step 2.2. Else if request is a string, then:
+        // Step 2.2.1. Set r to the associated request of the result of invoking the initial
+        // value of Request as constructor with request as its argument. If this throws an
+        // exception, return a promise rejected with that exception.
+        request @ RequestInfo::USVString(_) => {
+            let request = construct_request(cx, global, request)?;
+            Ok(Some(cache_request(cx, &request)))
+        },
     }
 }
 
@@ -172,67 +242,44 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
     fn Keys(
         &self,
         cx: &mut JSContext,
-        request: Option<RequestOrUSVString>,
-        _options: &CacheQueryOptions,
+        request: Option<RequestInfo>,
+        options: &CacheQueryOptions,
     ) -> RootedPromise {
-        // Step 1: Let r be null.
-        let mut r: Option<DomRoot<Request>> = None;
-
-        // Step 3: Let realm be this’s relevant realm.
-        // Note: the global is used as the realm; step re-ordered to make it available in Step 2.
+        // Step 3. Let realm be this’s relevant realm.
         let global = self.global();
 
-        // Step 4: Let promise be a new promise.
-        // Note: step re-ordered to make it available in Step 2.
+        // Step 4. Let promise be a new promise.
         let promise = Promise::new(cx, &global);
 
-        // Step 2: If the optional argument request is not omitted, then:
-        if let Some(request) = request {
-            // Step 2.1: If request is a Request object, then:
-            if let RequestOrUSVString::Request(request) = request {
-                // Step 2.1.1: Set r to request.
-                r = Some(request);
-            // Step 2.2: Else if request is a string, then:
-            } else if let RequestOrUSVString::USVString(request_string) = request {
-                // Step 2.2.1: Set r to the associated request of the result of
-                // invoking the initial value of Request as
-                // constructor with request as its argument.
-                let Ok(url) = ServoUrl::parse(&request_string) else {
-                    // If this throws an exception, return a promise rejected with that exception.
-                    // Note: only the url parse can error.
-                    promise.reject_error(cx, Error::Type(c"Invalid URL".to_owned()));
-                    return promise;
-                };
-                let request = Request::new(cx, &global, None, url, None /* state */);
-                r = Some(request);
-            }
-        }
+        // Step 1. Let r be null.
+        // Step 2. If the optional argument request is not omitted, then:
+        let options = options.convert();
+        let r = match request.map(|request| query_request(cx, &global, request, options)) {
+            None => None,
+            Some(Ok(Some(r))) => Some(r),
+            Some(Ok(None)) => {
+                promise.resolve_native(cx, &Vec::<DomRoot<Request>>::new());
+                return promise;
+            },
+            Some(Err(error)) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
 
-        // TODO: use r in the backend.
-        let _ = r;
-
-        // Step 5: Run these substeps in parallel:
-        let callback = self.get_or_setup_callback();
-        if global
-            .storage_threads()
-            .send(CacheStorageThreadMessage::Keys {
-                cache_name: self.name.to_string(),
+        // Step 5. Run these substeps in parallel:
+        let origin = global.origin().immutable().clone();
+        self.run_in_parallel(cx, &promise, |cache_name, callback| {
+            CacheStorageThreadMessage::Keys {
+                cache_name,
+                request: r,
+                options,
                 callback,
-                origin: global.origin().immutable().clone(),
-            })
-            .is_err()
-        {
-            promise.reject_error(
-                cx,
-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
-            );
-            return promise;
-        }
+                origin,
+            }
+        });
 
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
-
+        // Step 6. Return promise.
         promise
     }
 }
