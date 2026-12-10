@@ -226,6 +226,7 @@ impl CacheStorage {
             },
             CacheStorageThreadResponse::MatchAllResult(_) |
             CacheStorageThreadResponse::PutResult(_) |
+            CacheStorageThreadResponse::DeleteResult(_) |
             CacheStorageThreadResponse::KeysResult(_) => debug_assert!(
                 false,
                 "Unexpected Cache response in CacheStorage handle_response."

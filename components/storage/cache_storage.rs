@@ -63,6 +63,15 @@ trait CacheStorageEngine {
         operations: Vec<(CacheRequest, CacheResponse)>,
     ) -> Result<(), BatchCacheOperationsError>;
 
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-delete>
+    fn delete(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+        request: CacheRequest,
+        options: QueryOptions,
+    ) -> bool;
+
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     fn keys(
         &self,
@@ -93,6 +102,10 @@ pub struct RequestResponseList {
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-cache-batch-operation>
 enum CacheBatchOperation {
+    Delete {
+        request: CacheRequest,
+        options: QueryOptions,
+    },
     Put {
         request: CacheRequest,
         response: CacheResponse,
@@ -231,11 +244,27 @@ impl RequestResponseList {
         // Step 4. Try running the following substeps atomically:
         let result = (|| {
             // Step 4.1. Let resultList be an empty list.
-            let result_list = Vec::new();
+            let mut result_list = Vec::new();
 
             // Step 4.2. For each operation in operations:
             for operation in operations {
                 match operation {
+                    // Step 4.2.5. If operation’s type matches "delete", then:
+                    CacheBatchOperation::Delete { request, options } => {
+                        // Step 4.2.3. If the result of running Query Cache with operation’s
+                        // request, operation’s options, and addedItems is not empty, throw an
+                        // "InvalidStateError" DOMException.
+                        if added_items.query_cache(&request, options).next().is_some() {
+                            return Err(BatchCacheOperationsError::InvalidState);
+                        }
+
+                        // Step 4.2.5.1. Set requestResponses to the result of running Query
+                        // Cache with operation’s request and operation’s options.
+                        // Step 4.2.5.2. For each requestResponse in requestResponses:
+                        // Step 4.2.5.2.1. Remove the item whose value matches requestResponse
+                        // from cache.
+                        result_list.extend(self.remove_matching(&request, options));
+                    },
                     // Step 4.2.6. Else if operation’s type matches "put", then:
                     CacheBatchOperation::Put { request, response } => {
                         // Step 4.2.3. If the result of running Query Cache with operation’s
@@ -463,6 +492,23 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         cache.batch_cache_operations(operations).map(|_| ())
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-delete>
+    /// Step 12.2: Let requestResponses be the result of running Batch Cache Operations with operations.
+    fn delete(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+        request: CacheRequest,
+        options: QueryOptions,
+    ) -> bool {
+        let Some(cache) = self.cache_mut(origin, cache_name) else {
+            return false;
+        };
+        cache
+            .batch_cache_operations(vec![CacheBatchOperation::Delete { request, options }])
+            .is_ok_and(|request_responses| !request_responses.is_empty())
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     /// The parallel steps.
     fn keys(
@@ -688,6 +734,21 @@ where
                         .is_err()
                     {
                         error!("Failed to send response to script for Put message.");
+                    }
+                },
+                CacheStorageThreadMessage::Delete {
+                    cache_name,
+                    request,
+                    options,
+                    callback,
+                    origin,
+                } => {
+                    let deleted = self.engine.delete(&origin, &cache_name, request, options);
+                    if callback
+                        .send(CacheStorageThreadResponse::DeleteResult(deleted))
+                        .is_err()
+                    {
+                        error!("Failed to send response to script for Delete message.");
                     }
                 },
                 CacheStorageThreadMessage::Keys {

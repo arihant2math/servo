@@ -165,6 +165,14 @@ pub enum CacheStorageThreadMessage {
         callback: GenericCallback<CacheStorageThreadResponse>,
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations> with a "delete" operation.
+    Delete {
+        cache_name: String,
+        request: CacheRequest,
+        options: QueryOptions,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     Keys {
         cache_name: String,
@@ -197,6 +205,7 @@ pub enum CacheStorageThreadResponse {
     MatchAllResult(Vec<CacheResponse>),
     MatchResult(Option<CacheResponse>),
     PutResult(Result<(), BatchCacheOperationsError>),
+    DeleteResult(bool),
     KeysResult(Vec<CacheRequest>),
     DeleteCacheResult(Result<bool, String>),
     CacheNames(Vec<String>),

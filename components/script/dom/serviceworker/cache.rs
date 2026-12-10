@@ -196,6 +196,13 @@ impl Cache {
                 // errorData, in realm.
                 Err(error) => promise.reject_error(cx, error.convert()),
             },
+            // <https://w3c.github.io/ServiceWorker/#dom-cache-delete>
+            // Step 12.3.1. If errorData is null, then:
+            // Step 12.3.1.1. If requestResponses is not empty, resolve cacheJobPromise with true.
+            // Step 12.3.1.2. Else, resolve cacheJobPromise with false.
+            CacheStorageThreadResponse::DeleteResult(deleted) => {
+                promise.resolve_native(cx, &deleted)
+            },
             // <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
             CacheStorageThreadResponse::KeysResult(requests) => {
                 // Step 5.4. Queue a task, on promise’s relevant settings object’s responsible
@@ -402,7 +409,8 @@ fn construct_request(
     Request::Constructor(cx, global, None, request, &RequestInit::empty())
 }
 
-/// Step 2 of <https://w3c.github.io/ServiceWorker/#dom-cache-matchall> and
+/// Step 2 of <https://w3c.github.io/ServiceWorker/#dom-cache-matchall>,
+/// <https://w3c.github.io/ServiceWorker/#dom-cache-delete> and
 /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>.
 /// Returns `None` if r’s method is not `GET` and options.ignoreMethod is false.
 pub(crate) fn query_request(
@@ -610,6 +618,63 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
             vec![(inner_request, DomRoot::from_ref(response))],
             promise.clone(),
         );
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-delete>
+    fn Delete(
+        &self,
+        cx: &mut JSContext,
+        request: RequestInfo,
+        options: &CacheQueryOptions,
+    ) -> RootedPromise {
+        // Step 10. Let realm be this’s relevant realm.
+        let global = self.global();
+
+        // Step 11. Let cacheJobPromise be a new promise.
+        let promise = Promise::new(cx, &global);
+
+        // Step 1. Let r be null.
+        // Step 2. If request is a Request object, then:
+        // Step 2.1. Set r to request’s request.
+        // Step 2.2. If r’s method is not `GET` and options.ignoreMethod is false, return a
+        // promise resolved with false.
+        // Step 3. Else if request is a string, then:
+        // Step 3.1. Set r to the associated request of the result of invoking the initial value
+        // of Request as constructor with request as its argument. If this throws an exception,
+        // return a promise rejected with that exception.
+        let options = options.convert();
+        let r = match query_request(cx, &global, request, options) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                promise.resolve_native(cx, &false);
+                return promise;
+            },
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+
+        // Step 4. Let operations be an empty list.
+        // Step 5. Let operation be a cache batch operation.
+        // Step 6. Set operation’s type to "delete".
+        // Step 7. Set operation’s request to r.
+        // Step 8. Set operation’s options to options.
+        // Step 9. Append operation to operations.
+        // Step 12. Run the following substeps in parallel:
+        let origin = global.origin().immutable().clone();
+        self.run_in_parallel(cx, &promise, |cache_name, callback| {
+            CacheStorageThreadMessage::Delete {
+                cache_name,
+                request: r,
+                options,
+                callback,
+                origin,
+            }
+        });
+
+        // Step 13. Return cacheJobPromise.
         promise
     }
 
