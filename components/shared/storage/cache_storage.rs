@@ -71,6 +71,13 @@ pub struct QueryOptions {
     pub ignore_vary: bool,
 }
 
+/// The exceptions thrown by <https://w3c.github.io/ServiceWorker/#batch-cache-operations>.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum BatchCacheOperationsError {
+    Type,
+    InvalidState,
+}
+
 /// The field-values of the `Vary` header in `headers`.
 pub fn vary_field_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers
@@ -134,6 +141,13 @@ pub enum CacheStorageThreadMessage {
         proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations> with "put" operations.
+    Put {
+        cache_name: String,
+        operations: Vec<(CacheRequest, CacheResponse)>,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        origin: ImmutableOrigin,
+    },
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     Keys {
         cache_name: String,
@@ -163,6 +177,7 @@ pub enum CacheStorageThreadResponse {
         result: Result<(), String>,
         cache_name: String,
     },
+    PutResult(Result<(), BatchCacheOperationsError>),
     KeysResult(Vec<CacheRequest>),
     DeleteCacheResult(Result<bool, String>),
     CacheNames(Vec<String>),

@@ -13,8 +13,9 @@ use log::error;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{
-    CacheRequest, CacheResponse, CacheStorageError, CacheStorageThreadHandle,
-    CacheStorageThreadMessage, CacheStorageThreadResponse, QueryOptions, vary_field_values,
+    BatchCacheOperationsError, CacheRequest, CacheResponse, CacheStorageError,
+    CacheStorageThreadHandle, CacheStorageThreadMessage, CacheStorageThreadResponse, QueryOptions,
+    vary_field_values,
 };
 use storage_traits::client_storage::StorageProxyMap;
 
@@ -35,6 +36,14 @@ trait CacheStorageEngine {
         cache_name: String,
         proxy_map: &StorageProxyMap,
     ) -> Result<(), CacheStorageError<Self::Error>>;
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-put>
+    fn put(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+        operations: Vec<(CacheRequest, CacheResponse)>,
+    ) -> Result<(), BatchCacheOperationsError>;
 
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     fn keys(
@@ -62,6 +71,14 @@ trait CacheStorageEngine {
 pub struct RequestResponseList {
     /// A list of tuples consisting of a request (a request) and a response (a response)
     pub list: Vec<(CacheRequest, CacheResponse)>,
+}
+
+/// <https://w3c.github.io/ServiceWorker/#dfn-cache-batch-operation>
+enum CacheBatchOperation {
+    Put {
+        request: CacheRequest,
+        response: CacheResponse,
+    },
 }
 
 /// The combined value given `name` and `headers`, or `None` if `headers` does not contain `name`.
@@ -156,6 +173,107 @@ impl RequestResponseList {
                 )
             })
     }
+
+    /// Removes the entries returned by <https://w3c.github.io/ServiceWorker/#query-cache>
+    /// from this list, and returns them.
+    fn remove_matching(
+        &mut self,
+        request_query: &CacheRequest,
+        options: QueryOptions,
+    ) -> Vec<(CacheRequest, CacheResponse)> {
+        let (removed, kept) = std::mem::take(&mut self.list).into_iter().partition(
+            |(cached_request, cached_response)| {
+                request_matches_cached_item(
+                    request_query,
+                    cached_request,
+                    Some(cached_response),
+                    options,
+                )
+            },
+        );
+        self.list = kept;
+        removed
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations>
+    /// Note: the spec's resultList always contains every operation; this returns the entries
+    /// removed by "delete" operations instead, as needed by
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-delete>.
+    fn batch_cache_operations(
+        &mut self,
+        operations: Vec<CacheBatchOperation>,
+    ) -> Result<Vec<(CacheRequest, CacheResponse)>, BatchCacheOperationsError> {
+        // Step 1. Let cache be the relevant request response list.
+        // Step 2. Let backupCache be a new request response list that is a copy of cache.
+        let backup_cache = self.list.clone();
+
+        // Step 3. Let addedItems be an empty list.
+        let mut added_items = RequestResponseList::default();
+
+        // Step 4. Try running the following substeps atomically:
+        let result = (|| {
+            // Step 4.1. Let resultList be an empty list.
+            let result_list = Vec::new();
+
+            // Step 4.2. For each operation in operations:
+            for operation in operations {
+                match operation {
+                    // Step 4.2.6. Else if operation’s type matches "put", then:
+                    CacheBatchOperation::Put { request, response } => {
+                        // Step 4.2.3. If the result of running Query Cache with operation’s
+                        // request, operation’s options, and addedItems is not empty, throw an
+                        // "InvalidStateError" DOMException.
+                        if added_items
+                            .query_cache(&request, QueryOptions::default())
+                            .next()
+                            .is_some()
+                        {
+                            return Err(BatchCacheOperationsError::InvalidState);
+                        }
+
+                        // Step 4.2.6.3. If r’s url’s scheme is not one of "http" and "https",
+                        // throw a TypeError.
+                        if !matches!(request.url.scheme(), "http" | "https") {
+                            return Err(BatchCacheOperationsError::Type);
+                        }
+
+                        // Step 4.2.6.4. If r’s method is not `GET`, throw a TypeError.
+                        if request.method != Method::GET {
+                            return Err(BatchCacheOperationsError::Type);
+                        }
+
+                        // Step 4.2.6.6. Set requestResponses to the result of running Query
+                        // Cache with operation’s request.
+                        // Step 4.2.6.7. For each requestResponse of requestResponses:
+                        // Step 4.2.6.7.1. Remove the item whose value matches requestResponse
+                        // from cache.
+                        self.remove_matching(&request, QueryOptions::default());
+
+                        // Step 4.2.6.8. Append operation’s request/operation’s response to cache.
+                        self.list.push((request.clone(), response.clone()));
+
+                        // Step 4.2.6.10. Append operation’s request/operation’s response to
+                        // addedItems.
+                        added_items.list.push((request, response));
+                    },
+                }
+            }
+
+            // Step 4.3. Return resultList.
+            Ok(result_list)
+        })();
+
+        // Step 5. And then, if an exception was thrown, then:
+        if result.is_err() {
+            // Step 5.1. Remove all the items from the relevant request response list.
+            // Step 5.2. For each requestResponse of backupCache:
+            // Step 5.2.1. Append requestResponse to the relevant request response list.
+            self.list = backup_cache;
+        }
+
+        // Step 5.3. Throw the exception.
+        result
+    }
 }
 
 pub struct MemCacheStorageEngine {
@@ -168,6 +286,15 @@ impl MemCacheStorageEngine {
     /// <https://w3c.github.io/ServiceWorker/#dfn-relevant-request-response-list>
     fn cache(&self, origin: &ImmutableOrigin, cache_name: &str) -> Option<&RequestResponseList> {
         self.caches_by_origin.get(origin)?.get(cache_name)
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dfn-relevant-request-response-list>
+    fn cache_mut(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+    ) -> Option<&mut RequestResponseList> {
+        self.caches_by_origin.get_mut(origin)?.get_mut(cache_name)
     }
 }
 
@@ -233,6 +360,24 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // Step 2.4: Resolve promise with a new Cache object that represents cache.
         // Note: promise resolved in script.
         Ok(())
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-put>
+    /// Step 19.2.2: Invoke Batch Cache Operations with operations.
+    fn put(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: &str,
+        operations: Vec<(CacheRequest, CacheResponse)>,
+    ) -> Result<(), BatchCacheOperationsError> {
+        let Some(cache) = self.cache_mut(origin, cache_name) else {
+            return Ok(());
+        };
+        let operations = operations
+            .into_iter()
+            .map(|(request, response)| CacheBatchOperation::Put { request, response })
+            .collect();
+        cache.batch_cache_operations(operations).map(|_| ())
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
@@ -409,6 +554,20 @@ where
                         .is_err()
                     {
                         error!("Failed to send response to script for OpenCache message.");
+                    }
+                },
+                CacheStorageThreadMessage::Put {
+                    cache_name,
+                    operations,
+                    callback,
+                    origin,
+                } => {
+                    let result = self.engine.put(&origin, &cache_name, operations);
+                    if callback
+                        .send(CacheStorageThreadResponse::PutResult(result))
+                        .is_err()
+                    {
+                        error!("Failed to send response to script for Put message.");
                     }
                 },
                 CacheStorageThreadMessage::Keys {

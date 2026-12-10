@@ -503,8 +503,16 @@ impl Response {
         });
     }
 
+    pub(crate) fn status(&self) -> HttpStatus {
+        self.status.borrow().clone()
+    }
+
     pub(crate) fn set_status(&self, status: &HttpStatus) {
         self.status.borrow_mut().clone_from(status);
+    }
+
+    pub(crate) fn url(&self) -> Option<ServoUrl> {
+        self.url.borrow().clone()
     }
 
     pub(crate) fn set_final_url(&self, final_url: ServoUrl) {

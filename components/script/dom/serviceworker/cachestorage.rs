@@ -198,9 +198,10 @@ impl CacheStorage {
                 // Step 2.2: Resolve promise with cacheKeys.
                 promise.resolve_native(cx, &cache_keys);
             },
+            CacheStorageThreadResponse::PutResult(_) |
             CacheStorageThreadResponse::KeysResult(_) => debug_assert!(
                 false,
-                "Unexpected KeysResult response in CacheStorage handle_response."
+                "Unexpected Cache response in CacheStorage handle_response."
             ),
         }
     }

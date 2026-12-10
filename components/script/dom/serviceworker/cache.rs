@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use http::Method;
@@ -13,7 +15,8 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
 use storage_traits::cache_storage::{
-    CacheRequest, CacheStorageThreadMessage, CacheStorageThreadResponse, QueryOptions,
+    BatchCacheOperationsError, CacheRequest, CacheResponse, CacheResponseType,
+    CacheStorageThreadMessage, CacheStorageThreadResponse, QueryOptions, vary_field_values,
 };
 
 use crate::conversions::Convert;
@@ -21,14 +24,19 @@ use crate::dom::bindings::codegen::Bindings::CacheBinding::CacheMethods;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{
     RequestInfo, RequestInit, RequestMethods,
 };
+use crate::dom::bindings::codegen::Bindings::ResponseBinding::{
+    ResponseMethods, ResponseType as DOMResponseType,
+};
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::fetch::request::Request;
+use crate::dom::fetch::response::Response;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::{Promise, RootedPromise, TracedPromise};
+use crate::fetch::body::BodyMixin;
 
 /// <https://w3c.github.io/ServiceWorker/#cache>
 #[dom_struct]
@@ -138,6 +146,14 @@ impl Cache {
         };
         let global = self.global();
         match response {
+            // <https://w3c.github.io/ServiceWorker/#dom-cache-put>
+            CacheStorageThreadResponse::PutResult(result) => match result {
+                // Step 19.2.3.1. If errorData is null, resolve cacheJobPromise with undefined.
+                Ok(()) => promise.resolve_native(cx, &()),
+                // Step 19.2.3.2. Else, reject cacheJobPromise with a new exception with
+                // errorData, in realm.
+                Err(error) => promise.reject_error(cx, error.convert()),
+            },
             // <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
             CacheStorageThreadResponse::KeysResult(requests) => {
                 // Step 5.4. Queue a task, on promise’s relevant settings object’s responsible
@@ -173,6 +189,98 @@ impl Cache {
             ),
         }
     }
+
+    /// Reads all bytes of the bodies of the responses of `operations`, and then invokes
+    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations> with "put" operations,
+    /// settling `promise` with the result.
+    fn put_all(
+        &self,
+        cx: &mut JSContext,
+        operations: Vec<(CacheRequest, DomRoot<Response>)>,
+        promise: RootedPromise,
+    ) {
+        let mut readers = Vec::new();
+        let mut cache_operations = Vec::with_capacity(operations.len());
+        for (index, (request, response)) in operations.into_iter().enumerate() {
+            if let Some(stream) = response.body() {
+                match stream.acquire_default_reader(cx) {
+                    Ok(reader) => readers.push((index, reader)),
+                    Err(error) => return promise.reject_error(cx, error),
+                }
+            }
+            cache_operations.push((request, cache_response(cx, &response)));
+        }
+
+        if readers.is_empty() {
+            return self.send_put(cx, cache_operations, &promise);
+        }
+
+        let cache_operations = Rc::new(RefCell::new(cache_operations));
+        let remaining = Rc::new(Cell::new(readers.len()));
+        let this = Trusted::new(self);
+        for (index, reader) in readers {
+            let cache_operations = cache_operations.clone();
+            let remaining = remaining.clone();
+            let this = this.clone();
+            let success_promise = promise.clone();
+            let failure_promise = promise.clone();
+            reader.read_all_bytes(
+                cx,
+                Rc::new(move |cx, bytes| {
+                    cache_operations.borrow_mut()[index].1.body = Some(bytes);
+                    remaining.set(remaining.get() - 1);
+                    if remaining.get() == 0 {
+                        this.root()
+                            .send_put(cx, cache_operations.take(), &success_promise);
+                    }
+                }),
+                Rc::new(move |cx, error| failure_promise.reject(cx, error)),
+            );
+        }
+    }
+
+    fn send_put(
+        &self,
+        cx: &mut JSContext,
+        operations: Vec<(CacheRequest, CacheResponse)>,
+        promise: &RootedPromise,
+    ) {
+        let origin = self.global().origin().immutable().clone();
+        self.run_in_parallel(cx, promise, |cache_name, callback| {
+            CacheStorageThreadMessage::Put {
+                cache_name,
+                operations,
+                callback,
+                origin,
+            }
+        });
+    }
+}
+
+impl Convert<CacheResponseType> for DOMResponseType {
+    fn convert(self) -> CacheResponseType {
+        match self {
+            DOMResponseType::Basic => CacheResponseType::Basic,
+            DOMResponseType::Cors => CacheResponseType::Cors,
+            DOMResponseType::Default => CacheResponseType::Default,
+            DOMResponseType::Error => CacheResponseType::Error,
+            DOMResponseType::Opaque => CacheResponseType::Opaque,
+            DOMResponseType::Opaqueredirect => CacheResponseType::OpaqueRedirect,
+        }
+    }
+}
+
+impl Convert<Error> for BatchCacheOperationsError {
+    fn convert(self) -> Error {
+        match self {
+            BatchCacheOperationsError::Type => {
+                Error::Type(c"Invalid cache batch operation".to_owned())
+            },
+            BatchCacheOperationsError::InvalidState => Error::InvalidState(Some(
+                "Cache batch operations would add duplicate entries".to_owned(),
+            )),
+        }
+    }
 }
 
 impl Convert<QueryOptions> for &CacheQueryOptions {
@@ -192,6 +300,17 @@ fn cache_request(cx: &mut JSContext, request: &Request) -> CacheRequest {
         url: inner_request.url(),
         method: inner_request.method.clone(),
         headers: request.Headers(cx).get_headers_list(),
+    }
+}
+
+/// A copy of the response of `response`, without its body.
+fn cache_response(cx: &mut JSContext, response: &Response) -> CacheResponse {
+    CacheResponse {
+        response_type: response.Type().convert(),
+        url: response.url(),
+        status: response.status(),
+        headers: response.Headers(cx).get_headers_list(),
+        body: None,
     }
 }
 
@@ -237,7 +356,91 @@ fn query_request(
     }
 }
 
+fn is_http_scheme(request: &CacheRequest) -> bool {
+    matches!(request.url.scheme(), "http" | "https")
+}
+
 impl CacheMethods<crate::DomTypeHolder> for Cache {
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-put>
+    fn Put(&self, cx: &mut JSContext, request: RequestInfo, response: &Response) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+
+        // Step 1. Let innerRequest be null.
+        // Step 2. If request is a Request object, then set innerRequest to request’s request.
+        // Step 3. Else:
+        // Step 3.1. Let requestObj be the result of invoking Request’s constructor with request
+        // as its argument. If this throws an exception, return a promise rejected with exception.
+        // Step 3.2. Set innerRequest to requestObj’s request.
+        let inner_request = match request {
+            RequestInfo::Request(request) => cache_request(cx, &request),
+            request @ RequestInfo::USVString(_) => match construct_request(cx, &global, request) {
+                Ok(request) => cache_request(cx, &request),
+                Err(error) => {
+                    promise.reject_error(cx, error);
+                    return promise;
+                },
+            },
+        };
+
+        // Step 4. If innerRequest’s url’s scheme is not one of "http" and "https", or
+        // innerRequest’s method is not `GET`, return a promise rejected with a TypeError.
+        if !is_http_scheme(&inner_request) || inner_request.method != Method::GET {
+            promise.reject_error(cx, Error::Type(c"Request is not cacheable".to_owned()));
+            return promise;
+        }
+
+        // Step 5. Let innerResponse be response’s response.
+        // Step 6. If innerResponse’s status is 206, return a promise rejected with a TypeError.
+        if response.Status() == 206 {
+            promise.reject_error(cx, Error::Type(c"Response status is 206".to_owned()));
+            return promise;
+        }
+
+        // Step 7. If innerResponse’s header list contains a header named `Vary`, then:
+        // Step 7.1. Let fieldValues be the list containing the items corresponding to the Vary
+        // header’s field-values.
+        // Step 7.2. For each fieldValue in fieldValues:
+        // Step 7.2.1. If fieldValue matches "*", return a promise rejected with a TypeError.
+        if vary_field_values(&response.Headers(cx).get_headers_list()).any(|value| value == "*") {
+            promise.reject_error(cx, Error::Type(c"Response has a Vary: * header".to_owned()));
+            return promise;
+        }
+
+        // Step 8. If innerResponse’s body is disturbed or locked, return a promise rejected
+        // with a TypeError.
+        if response.is_disturbed() || response.is_locked() {
+            promise.reject_error(cx, Error::Type(c"Response body is unusable".to_owned()));
+            return promise;
+        }
+
+        // Step 9. Let clonedResponse be a clone of innerResponse.
+        // Step 10. Let bodyReadPromise be a promise resolved with undefined.
+        // Step 11. If innerResponse’s body is non-null, run these substeps:
+        // Step 11.1. Let stream be innerResponse’s body’s stream.
+        // Step 11.2. Let reader be the result of getting a reader for stream.
+        // Step 11.3. Set bodyReadPromise to the result of reading all bytes from reader.
+        // Step 12. Let operations be an empty list.
+        // Step 13. Let operation be a cache batch operation.
+        // Step 14. Set operation’s type to "put".
+        // Step 15. Set operation’s request to innerRequest.
+        // Step 16. Set operation’s response to clonedResponse.
+        // Step 17. Append operation to operations.
+        // Step 18. Let realm be this’s relevant realm.
+        // Step 19. Return the result of the fulfillment of bodyReadPromise:
+        // Step 19.1. Let cacheJobPromise be a new promise.
+        // Step 19.2. Return cacheJobPromise and run these steps in parallel:
+        // Step 19.2.1. Let errorData be null.
+        // Step 19.2.2. Invoke Batch Cache Operations with operations. If this throws an
+        // exception, set errorData to the exception.
+        self.put_all(
+            cx,
+            vec![(inner_request, DomRoot::from_ref(response))],
+            promise.clone(),
+        );
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
     fn Keys(
         &self,
