@@ -9,6 +9,8 @@ use std::rc::Rc;
 use dom_struct::dom_struct;
 use http::Method;
 use js::context::JSContext;
+use js::realm::CurrentRealm;
+use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -28,6 +30,7 @@ use crate::dom::bindings::codegen::Bindings::ResponseBinding::{
     ResponseMethods, ResponseType as DOMResponseType,
 };
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
+use crate::dom::bindings::conversions::root_from_handlevalue;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -36,9 +39,12 @@ use crate::dom::fetch::request::Request;
 use crate::dom::fetch::response::Response;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::headers::Guard;
+use crate::dom::promise::wait_for_all;
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::{Promise, RootedPromise, TracedPromise};
 use crate::fetch::body::BodyMixin;
+use crate::fetch::fetch;
 
 /// <https://w3c.github.io/ServiceWorker/#cache>
 #[dom_struct]
@@ -447,6 +453,66 @@ fn is_http_scheme(request: &CacheRequest) -> bool {
     matches!(request.url.scheme(), "http" | "https")
 }
 
+/// The processResponse steps of <https://w3c.github.io/ServiceWorker/#dom-cache-addall>.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct AddAllProcessResponse {
+    response_promise: TracedPromise,
+}
+
+impl Callback for AddAllProcessResponse {
+    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
+        let Ok(response) = root_from_handlevalue::<Response>(cx, value) else {
+            return self.response_promise.reject_error(
+                cx,
+                Error::Type(c"Fetch did not return a Response".to_owned()),
+            );
+        };
+
+        // Step 5.6.1. If response’s type is "error", or response’s status is not an ok status
+        // or is 206, reject responsePromise with a TypeError.
+        if response.Type() == DOMResponseType::Error || !response.Ok() || response.Status() == 206 {
+            return self
+                .response_promise
+                .reject_error(cx, Error::Type(c"Response is not cacheable".to_owned()));
+        }
+
+        // Step 5.6.2. Else if response’s header list contains a header named `Vary`, then:
+        // Step 5.6.2.1. Let fieldValues be the list containing the elements corresponding to
+        // the field-values of the Vary header.
+        // Step 5.6.2.2. For each fieldValue of fieldValues:
+        // Step 5.6.2.2.1. If fieldValue matches "*", then:
+        if vary_field_values(&response.Headers(cx).get_headers_list()).any(|value| value == "*") {
+            // Step 5.6.2.2.1.1. Reject responsePromise with a TypeError.
+            // Step 5.6.2.2.1.2. For each fetchController of fetchControllers, abort fetchController.
+            // TODO: Abort the other fetches.
+            // Step 5.6.2.2.1.3. Abort these steps.
+            return self
+                .response_promise
+                .reject_error(cx, Error::Type(c"Response has a Vary: * header".to_owned()));
+        }
+
+        // Step 5.6. To processResponseEndOfBody for response:
+        // Step 5.6.2. Resolve responsePromise with response.
+        // Note: the body is read, and the aborted flag checked, by `put_all`.
+        self.response_promise.resolve_native(cx, &response);
+    }
+}
+
+/// Rejects responsePromise of <https://w3c.github.io/ServiceWorker/#dom-cache-addall> if the
+/// fetch fails.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct AddAllFetchFailed {
+    response_promise: TracedPromise,
+}
+
+impl Callback for AddAllFetchFailed {
+    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
+        self.response_promise.reject(cx, value);
+    }
+}
+
 impl CacheMethods<crate::DomTypeHolder> for Cache {
     /// <https://w3c.github.io/ServiceWorker/#dom-cache-match>
     fn Match(
@@ -538,6 +604,139 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
         });
 
         // Step 6. Return promise.
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-add>
+    fn Add(&self, cx: &mut CurrentRealm, request: RequestInfo) -> RootedPromise {
+        // Step 1. Let requests be an array containing only request.
+        // Step 2. Let responseArrayPromise be the result of running the algorithm specified in
+        // addAll(requests) passing requests as the argument.
+        // Step 3. Return the result of reacting to responseArrayPromise with a fulfillment
+        // handler that returns undefined.
+        // Note: the promise returned by addAll is already resolved with undefined.
+        self.AddAll(cx, vec![request])
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-cache-addall>
+    fn AddAll(&self, cx: &mut CurrentRealm, requests: Vec<RequestInfo>) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new_in_realm(cx);
+
+        // Step 1. Let responsePromises be an empty list.
+        // Step 2. Let requestList be an empty list.
+        // Step 3. For each request whose type is Request in requests:
+        // Step 3.1. Let r be request’s request.
+        // Step 3.2. If r’s url’s scheme is not one of "http" and "https", or r’s method is not
+        // `GET`, return a promise rejected with a TypeError.
+        // Step 4. Let fetchControllers be a list of fetch controllers.
+        // Step 5. For each request in requests:
+        // Step 5.1. Let r be the associated request of the result of invoking the initial value
+        // of Request as constructor with request as its argument. If this throws an exception,
+        // return a promise rejected with that exception.
+        // Step 5.2. If r’s url’s scheme is not one of "http" and "https", then:
+        // Step 5.2.1. For each fetchController of fetchControllers, abort fetchController.
+        // Step 5.2.2. Return a promise rejected with a TypeError.
+        // Step 5.4. Add r to requestList.
+        // Note: all requests are checked before fetching any of them, so there is nothing to
+        // abort.
+        let mut request_objects = Vec::with_capacity(requests.len());
+        for request in requests {
+            if let RequestInfo::Request(request) = &request {
+                let r = cache_request(cx, request);
+                if !is_http_scheme(&r) || r.method != Method::GET {
+                    promise.reject_error(cx, Error::Type(c"Request is not cacheable".to_owned()));
+                    return promise;
+                }
+            }
+            let request = match construct_request(cx, &global, request) {
+                Ok(request) => request,
+                Err(error) => {
+                    promise.reject_error(cx, error);
+                    return promise;
+                },
+            };
+            if !is_http_scheme(&cache_request(cx, &request)) {
+                promise.reject_error(cx, Error::Type(c"Request is not cacheable".to_owned()));
+                return promise;
+            }
+            request_objects.push(request);
+        }
+
+        let mut request_list = Vec::with_capacity(request_objects.len());
+        let mut response_promises = Vec::with_capacity(request_objects.len());
+        for request in request_objects {
+            request_list.push(cache_request(cx, &request));
+
+            // Step 5.5. Let responsePromise be a new promise.
+            let response_promise = Promise::new_in_realm(cx);
+
+            // Step 5.6. Run the following substeps in parallel:
+            // Append the result of fetching r.
+            let fetch_promise = fetch::Fetch(
+                &global,
+                RequestInfo::Request(request),
+                &RequestInit::empty(),
+                cx,
+            );
+            let handler = PromiseNativeHandler::new(
+                cx,
+                &global,
+                Some(Box::new(AddAllProcessResponse {
+                    response_promise: response_promise.to_traced(),
+                })),
+                Some(Box::new(AddAllFetchFailed {
+                    response_promise: response_promise.to_traced(),
+                })),
+            );
+            fetch_promise.append_native_handler(cx, &handler);
+
+            // Step 5.7. Add responsePromise to responsePromises.
+            response_promises.push(response_promise);
+        }
+
+        // Step 6. Let p be the result of getting a promise to wait for all of responsePromises.
+        // Step 7. Return the result of reacting to p with a fulfillment handler that, when
+        // called with argument responses, performs the following substeps:
+        let this = Trusted::new(self);
+        let success_promise = promise.clone();
+        let failure_promise = promise.clone();
+        wait_for_all(
+            cx,
+            &global,
+            response_promises,
+            Rc::new(move |cx, responses| {
+                // Step 7.1. Let operations be an empty list.
+                // Step 7.2. Let index be zero.
+                // Step 7.3. For each response in responses:
+                // Step 7.3.1. Let operation be a cache batch operation.
+                // Step 7.3.2. Set operation’s type to "put".
+                // Step 7.3.3. Set operation’s request to requestList[index].
+                // Step 7.3.4. Set operation’s response to response.
+                // Step 7.3.5. Append operation to operations.
+                // Step 7.3.6. Increment index by one.
+                let responses: Result<Vec<DomRoot<Response>>, ()> = responses
+                    .into_iter()
+                    .map(|response| root_from_handlevalue::<Response>(cx, response))
+                    .collect();
+                let Ok(responses) = responses else {
+                    return success_promise
+                        .reject_error(cx, Error::Type(c"Expected a Response".to_owned()));
+                };
+                let operations = request_list.clone().into_iter().zip(responses).collect();
+
+                // Step 7.4. Let realm be this’s relevant realm.
+                // Step 7.5. Let cacheJobPromise be a new promise.
+                // Step 7.6. Run the following substeps in parallel:
+                // Step 7.6.1. Let errorData be null.
+                // Step 7.6.2. Invoke Batch Cache Operations with operations. If this throws an
+                // exception, set errorData to the exception.
+                // Step 7.7. Return cacheJobPromise.
+                this.root().put_all(cx, operations, success_promise.clone());
+            }),
+            Rc::new(move |cx, reason| failure_promise.reject(cx, reason)),
+        );
+
         promise
     }
 

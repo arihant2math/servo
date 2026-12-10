@@ -9,6 +9,8 @@ interface Cache {
   // [NewObject] Promise<FrozenArray<Response>> matchAll(optional RequestInfo request, optional CacheQueryOptions options = {});
   // Workaround until FrozenArray get implemented.
   [NewObject] Promise<sequence<Response>> matchAll(optional RequestInfo request, optional CacheQueryOptions options = {});
+  [NewObject] Promise<undefined> add(RequestInfo request);
+  [NewObject] Promise<undefined> addAll(sequence<RequestInfo> requests);
   [NewObject] Promise<undefined> put(RequestInfo request, Response response);
   [NewObject] Promise<boolean> delete(RequestInfo request, optional CacheQueryOptions options = {});
   // [NewObject] Promise<FrozenArray<Request>> keys(optional RequestInfo request, optional CacheQueryOptions options = {});
