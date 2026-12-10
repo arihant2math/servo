@@ -14,13 +14,17 @@ use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
 use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
 
-use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::CacheStorageMethods;
+use crate::conversions::Convert;
+use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::{
+    CacheStorageMethods, MultiCacheQueryOptions,
+};
+use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestInfo;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::serviceworker::cache::Cache;
+use crate::dom::serviceworker::cache::{Cache, query_request, response_from_cache};
 use crate::dom::{Promise, RootedPromise, TracedPromise};
 
 /// <https://w3c.github.io/ServiceWorker/#cachestorage>
@@ -198,8 +202,29 @@ impl CacheStorage {
                 // Step 2.2: Resolve promise with cacheKeys.
                 promise.resolve_native(cx, &cache_keys);
             },
+            // <https://w3c.github.io/ServiceWorker/#dom-cachestorage-match>
+            CacheStorageThreadResponse::MatchResult(response) => {
+                let Some(promise) = self
+                    .pending_promises
+                    .borrow_mut()
+                    .pop_front()
+                    .map(|promise| promise.root(cx))
+                else {
+                    debug_assert!(false, "No pending promise for MatchResult response.");
+                    return;
+                };
+                match response {
+                    // Step 1.1.2. Resolve promise with undefined.
+                    None => promise.resolve_native(cx, &()),
+                    // Step 1.1.1.1.1. Resolve promise with the result of running the algorithm
+                    // specified in match(request, options) method of Cache interface.
+                    Some(response) => match response_from_cache(cx, &self.global(), response) {
+                        Ok(response) => promise.resolve_native(cx, &response),
+                        Err(error) => promise.reject_error(cx, error),
+                    },
+                }
+            },
             CacheStorageThreadResponse::MatchAllResult(_) |
-            CacheStorageThreadResponse::MatchResult(_) |
             CacheStorageThreadResponse::PutResult(_) |
             CacheStorageThreadResponse::KeysResult(_) => debug_assert!(
                 false,
@@ -241,6 +266,62 @@ fn relevant_name_to_cache_map(
 }
 
 impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+    /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-match>
+    fn Match(
+        &self,
+        cx: &mut JSContext,
+        request: RequestInfo,
+        options: &MultiCacheQueryOptions,
+    ) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+
+        // Step 1. If options["cacheName"] exists, then:
+        // Step 1.1. Return a new promise promise and run the following substeps in parallel:
+        // Step 2. Else:
+        // Step 2.1. Let promise be a promise resolved with undefined.
+        // Step 2.2. For each cacheName → cache of the relevant name to cache map, run the
+        // algorithm specified in match(request, options) method of Cache interface.
+        // Note: the steps of match(request, options) of Cache before its parallel steps are run
+        // once here, and the rest of these steps in the backend.
+        let query_options = (&options.parent).convert();
+        let request = match query_request(cx, &global, request, query_options) {
+            Ok(Some(request)) => request,
+            Ok(None) => {
+                promise.resolve_native(cx, &());
+                return promise;
+            },
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+        let callback = self.get_or_setup_callback();
+        if global
+            .storage_threads()
+            .send(CacheStorageThreadMessage::Match {
+                cache_name: options.cacheName.as_ref().map(|name| name.to_string()),
+                request,
+                options: query_options,
+                callback,
+                origin: global.origin().immutable().clone(),
+            })
+            .is_err()
+        {
+            promise.reject_error(
+                cx,
+                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+            );
+            return promise;
+        }
+
+        self.pending_promises
+            .borrow_mut()
+            .push_back(promise.to_traced());
+
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     fn Has(&self, cx: &mut JSContext, cache_name: DOMString) -> RootedPromise {
         let global = self.global();

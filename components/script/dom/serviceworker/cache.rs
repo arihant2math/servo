@@ -371,7 +371,7 @@ fn cache_response(cx: &mut JSContext, response: &Response) -> CacheResponse {
 
 /// A new Response object associated with `response` and a new Headers object whose guard is
 /// "immutable".
-fn response_from_cache(
+pub(crate) fn response_from_cache(
     cx: &mut JSContext,
     global: &GlobalScope,
     response: CacheResponse,
@@ -405,7 +405,7 @@ fn construct_request(
 /// Step 2 of <https://w3c.github.io/ServiceWorker/#dom-cache-matchall> and
 /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>.
 /// Returns `None` if r’s method is not `GET` and options.ignoreMethod is false.
-fn query_request(
+pub(crate) fn query_request(
     cx: &mut JSContext,
     global: &GlobalScope,
     request: RequestInfo,
