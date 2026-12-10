@@ -2,11 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
@@ -35,10 +35,10 @@ pub(crate) struct Cache {
     name: TracedDOMString,
 
     #[no_trace]
-    callback: RefCell<Option<GenericCallback<CacheStorageThreadResponse>>>,
+    callback: DomRefCell<Option<GenericCallback<CacheStorageThreadResponse>>>,
 
     // Dequeue of pending promises for backend operations.
-    pending_promises: RefCell<VecDeque<TracedPromise>>,
+    pending_promises: DomRefCell<VecDeque<TracedPromise>>,
 }
 
 impl Cache {
@@ -56,7 +56,7 @@ impl Cache {
     }
 
     /// Setup the callback to the backend service, if this hasn't been done already.
-    pub(crate) fn get_or_setup_callback(&self) -> GenericCallback<CacheStorageThreadResponse> {
+    fn get_or_setup_callback(&self) -> GenericCallback<CacheStorageThreadResponse> {
         if let Some(cb) = self.callback.borrow().as_ref() {
             return cb.clone();
         }
